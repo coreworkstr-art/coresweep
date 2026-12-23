@@ -288,7 +288,7 @@ async function visual(page: Page, config: Config, screen: string, raise: Raise, 
   const root = join(config.scenarios, '..');
   const name = join('baselines', `${config.browser}-${process.platform}-${sha256(screen).slice(0, 12)}.png`);
   const file = inside(root, name, 'A visual baseline');
-  const shot = await page.screenshot({ animations: 'disabled', caret: 'hide', mask: [page.locator('input,textarea')] });
+  const shot = await page.screenshot({ animations: 'disabled', caret: 'hide', mask: [page.locator('input,textarea,[data-sensitive]')] });
   if (!existsSync(file)) {
     writeInside(root, name, shot, 'A visual baseline');
     notes(`Visual baseline created for ${screen}`);
