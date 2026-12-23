@@ -1,0 +1,22 @@
+name: Missed or misjudged control
+description: A control was not found, wrongly blocked, or should have been blocked
+labels: [detection]
+body:
+  - type: dropdown
+    attributes:
+      label: Problem
+      options:
+        - Not found
+        - Blocked although harmless
+        - Exercised although destructive
+        - False finding
+    validations: { required: true }
+  - type: textarea
+    attributes:
+      label: HTML or view hierarchy of the control
+      render: html
+    validations: { required: true }
+  - type: textarea
+    attributes:
+      label: Its record in report.json
+      render: json

@@ -1,0 +1,20 @@
+{
+  "$schema": "./node_modules/@stryker-mutator/core/schema/stryker-schema.json",
+  "testRunner": "vitest",
+  "vitest": { "configFile": "vitest.mutation.config.ts" },
+  "plugins": ["@stryker-mutator/vitest-runner"],
+  "mutate": [
+    "src/core/policy.ts",
+    "src/core/ledger.ts",
+    "src/core/redact.ts",
+    "src/core/identity.ts",
+    "src/scenario/heal.ts",
+    "src/sandbox/proxy.ts"
+  ],
+  "ignorePatterns": ["fixtures/android/build", ".coresweep", "dist", "PROJE_PLANI.md"],
+  "reporters": ["clear-text", "json", "html"],
+  "clearTextReporter": { "allowColor": false, "logTests": false, "reportTests": false },
+  "concurrency": 5,
+  "coverageAnalysis": "perTest",
+  "thresholds": { "high": 90, "low": 80, "break": 80 }
+}

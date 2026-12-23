@@ -1,0 +1,15 @@
+node_modules/
+dist/
+coverage/
+reports/
+.stryker-tmp/
+.coresweep/
+.env*
+*.keystore
+fixtures/android/build/
+integrity.json
+# Private planning notes, not part of the product
+PROJE_PLANI.md
+TEST_REHBERI.md
+# Recorded sessions
+auth.json
