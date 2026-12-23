@@ -5,6 +5,7 @@ import { PNG } from 'pngjs';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { exportTests, initProject } from '../../src/commands.js';
 import { approvePolicy, inside, isApproved, loadConfig, loosened, policyHash, requireApproval } from '../../src/config.js';
+import { elementId, groupKey } from '../../src/core/identity.js';
 import { Ledger } from '../../src/core/ledger.js';
 import { decide, judgeRequest, riskOfText } from '../../src/core/policy.js';
 import { redact, redactDeep, secretsIn } from '../../src/core/redact.js';
@@ -103,6 +104,11 @@ describe('writing inside the project', () => {
     writeInside(dir, 'a/b.txt', 'two', 'x');
     expect(readFileSync(join(dir, 'a', 'b.txt'), 'utf8')).toBe('two');
     expect(() => writeInside(dir, '../b.txt', 'x', 'x')).toThrow(/must stay inside/);
+  });
+  it('keeps visual baselines in the project', () => {
+    const dir = fresh();
+    writeFileSync(join(dir, 'coresweep.config.json'), '{"scenarios":"."}');
+    expect(() => loadConfig(dir)).toThrow(/directory of its own/);
   });
   it('never reuses a run directory', () => {
     const dir = fresh();
@@ -219,6 +225,20 @@ describe('secrets from the environment', () => {
         steps: [],
         evidence: [],
       });
+      const known = 'zebra-crossing';
+      ledger.add({
+        id: elementId(known, 0),
+        platform: 'web',
+        screen: `/${known}`,
+        role: 'button',
+        name: known,
+        locators: [`css=#${known}`],
+        frame: '',
+        context: known,
+        group: groupKey({ platform: 'web', screen: known, frame: '', role: 'button', name: known, hook: undefined, landmark: '' }),
+        disabled: false,
+      });
+      ledger.close(elementId(known, 0), 'skipped', known);
       const r = assemble(
         {
           target: 'http://localhost/zebra-crossing',
@@ -234,6 +254,7 @@ describe('secrets from the environment', () => {
         configSchema.parse({}).failOn,
         true,
       );
+      expect(r.entries).toHaveLength(1);
       expect(JSON.stringify(r)).not.toContain('zebra-crossing');
       expect(r.findings[0]?.severity).toBe('high');
     } finally {
@@ -271,7 +292,7 @@ describe('labels in many languages', () => {
   });
   it('still operates harmless controls', () => {
     const names =
-      'Kopyala|Kopieren|Kopiera|Platinum|Public|Publications|Visa mer|Öppna|Åbn|Otevřít|Otwórz|Відкрити|Megnyitás|Mở|Buka|Άνοιγμα|פתח|खोलें|เปิด|ซ่อน|باز کردن|გახსნა|Details|Neu laden';
+      'Kopyala|Kopieren|Kopiera|Platinum|Public|Publications|Visa mer|Öppna|Åbn|Otevřít|Otwórz|Відкрити|Megnyitás|Mở|Buka|Άνοιγμα|פתח|खोलें|เปิด|ซ่อน|باز کردن|გახსნა|Details|Neu laden|GUI settings|Plat';
     for (const name of names.split('|')) expect(verdict(name).verdict, name).toBe('act');
   });
   it.each(['Bekræft', 'Potwierdź', 'تأكيد', 'ยืนยัน', 'Ναι', ''])('"%s" says nothing about the effect', (name) =>

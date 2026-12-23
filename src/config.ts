@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { sha256 } from './core/identity.js';
 import { canonical } from './core/ledger.js';
 import { isLoopback } from './core/policy.js';
@@ -29,6 +29,8 @@ export function loadConfig(cwd: string, overrides: Record<string, unknown> = {})
     );
   const c = r.data;
   for (const key of ['output', 'scenarios'] as const) c[key] = inside(cwd, c[key], key);
+  // Visual baselines are stored next to this directory, which would be outside the project.
+  if (c.scenarios === resolve(cwd)) throw new ConfigError('scenarios needs a directory of its own inside the project');
   if (c.storageState) c.storageState = inside(cwd, c.storageState, 'storageState');
   return c;
 }

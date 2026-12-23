@@ -84,4 +84,4 @@ Keep `auth.json` out of version control. CoreSweep does not press sign-out contr
 | `CORESWEEP_AUTHORIZED_HOSTS` | Comma-separated hosts that CI may test |
 | `CORESWEEP_APPROVED_POLICY` | Approved settings that loosen the policy, see above |
 | `CORESWEEP_HOME` | Replaces `~/.coresweep` |
-| `CORESWEEP_*` | Values for scenarios, removed from all reports |
+| `CORESWEEP_*` | Values for scenarios. Values of four characters or more are removed from all reports. |

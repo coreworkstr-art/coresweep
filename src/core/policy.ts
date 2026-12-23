@@ -60,7 +60,7 @@ const LEXICON: Record<Exclude<Risk, 'external' | 'unknown'>, string> = {
     'ode odeme* satin siparis* havale* abone* iade* ' +
     'bezahl* kauf* bestell* ueberweis* payer paiement* achet* commander commande pagar* pago* comprar* pagamento* acquist* ordina* ' +
     'betal* zaplac* kup оплат* купит* 支付 付款 购买 購入 支払* 注文 결제 구매 دفع شراء ' +
-    'kop kob kjop* bestill* maksa* osta tilaa plat platba platit zaplat* koupit objedn* zamow* plati kupi ' +
+    'kop kob kjop* bestill* maksa* osta tilaa platba platit zaplat* koupit objedn* zamow* plati kupi ' +
     'сплат* купув* придба* замов* плати поръч* plateste* cumpara* comanda fizet* vasarl* megrendel* ' +
     'mua bayar* beli pesan πληρωμ* πληρων* πληρωσ* αγορα* παραγγελ* תשלום שלם קנה קני רכיש הזמן भुगतान* खरीद* ख़रीद* ชำระ จ่าย ซื้อ پرداخت خرید გადახდ* ყიდვ*',
   send:
@@ -70,7 +70,7 @@ const LEXICON: Record<Exclude<Risk, 'external' | 'unknown'>, string> = {
     'verstuur* wyslij* отправ* опубликов* 发送 發送 发布 送信 投稿 公開 보내기 게시 إرسال نشر ' +
     'skicka* publicera* publiser* dela udgiv* laheta* julkaise* odesl* odesil* posla* odosl* sdilet zdiel* zverejn* opublikuj* udostepnij* posalji* ' +
     'надісл* надсил* відправ* опублік* поділи* изпрат* trimit* publica distribui* kuld* elkuld* megoszt* kozzetet* ' +
-    'gui kirim* bagikan* terbitkan* hantar* αποστολ* στειλ* δημοσιευ* κοινοπ* שלח שליח פרסם שתף भेज* साझा प्रकाशित ส่ง แชร์ เผยแพร่ ارسال انتشار اشتراک გაგზავნ*',
+    'kirim* bagikan* terbitkan* hantar* αποστολ* στειλ* δημοσιευ* κοινοπ* שלח שליח פרסם שתף भेज* साझा प्रकाशित ส่ง แชร์ เผยแพร่ ارسال انتشار اشتراک გაგზავნ*',
   session:
     'logout logoff signout signoff log-out sign-out ' +
     'cikis* oturumu ' +
@@ -98,6 +98,9 @@ const PHRASES: [RegExp, Risk][] = [
   [/\bpaylas/, 'send'],
   [/\bempty (?:the |your )?(?:cart|trash|bin)\b/, 'delete'],
 ];
+
+/** Vietnamese "send". Without its accents it is the English "GUI". */
+const GUI = /(?<!\p{L})gửi(?!\p{L})/iu;
 
 /** Labels that say nothing about what the control does, icon-only controls included. */
 const VAGUE = labels(
@@ -144,6 +147,7 @@ export function riskOfText(text: string, dangerWords: readonly string[] = []): R
   const t = fold(text).replace(DRAG, ' ');
   if (!t.trim()) return undefined;
   if (dangerWords.length && compile([...dangerWords]).test(t)) return 'delete';
+  if (GUI.test(text.normalize('NFC'))) return 'send';
   for (const [re, risk] of PHRASES) if (re.test(t)) return risk;
   return MATCHERS.find(([, re]) => re.test(t))?.[0];
 }
