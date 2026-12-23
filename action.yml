@@ -1,0 +1,80 @@
+name: CoreSweep
+description: End-to-end tests that account for every control of a web app
+branding:
+  icon: check-circle
+  color: green
+inputs:
+  url:
+    description: Address of the app. Defaults to "url" in coresweep.config.json.
+    default: ''
+  start:
+    description: Command that starts the app in the background
+    default: ''
+  command:
+    description: '"run" explores the app and runs the scenarios, "test" runs only the scenarios'
+    default: run
+  browser:
+    description: chromium, firefox, webkit or all
+    default: chromium
+  minutes:
+    description: Time budget per browser
+    default: '10'
+  attest:
+    description: 'Set to "true" to sign the reports. The job needs the permissions "id-token: write" and "attestations: write".'
+    default: 'false'
+  working-directory:
+    description: Directory that contains coresweep.config.json
+    default: .
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: 24
+    - name: Install CoreSweep
+      shell: bash
+      env:
+        BROWSER: ${{ inputs.browser }}
+        TOOL_DIR: ${{ runner.temp }}/coresweep
+      run: |
+        case "$BROWSER" in chromium|firefox|webkit) list="$BROWSER" ;; all) list="chromium firefox webkit" ;; *) echo "::error::Unknown browser"; exit 2 ;; esac
+        version="$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version' "$GITHUB_ACTION_PATH/package.json")"
+        mkdir -p "$TOOL_DIR"
+        npm install --prefix "$TOOL_DIR" --no-audit --no-fund --ignore-scripts "coresweep@$version"
+        node "$TOOL_DIR/node_modules/playwright/cli.js" install --with-deps $list
+    - name: Test
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        URL: ${{ inputs.url }}
+        START: ${{ inputs.start }}
+        COMMAND: ${{ inputs.command }}
+        BROWSER: ${{ inputs.browser }}
+        MINUTES: ${{ inputs.minutes }}
+        CLI: ${{ runner.temp }}/coresweep/node_modules/coresweep/dist/cli.js
+      run: |
+        case "$COMMAND" in run|test) ;; *) echo "::error::command must be run or test"; exit 2 ;; esac
+        if [ -n "$START" ]; then
+          bash -c "$START" > "$RUNNER_TEMP/app.log" 2>&1 &
+          if [ -n "$URL" ]; then
+            for _ in $(seq 1 120); do curl -s -o /dev/null "$URL" && break; sleep 1; done
+            curl -s -o /dev/null "$URL" || { echo "::error::The app did not answer"; tail -n 50 "$RUNNER_TEMP/app.log"; exit 2; }
+          fi
+        fi
+        code=0
+        node "$CLI" "$COMMAND" ${URL:+"$URL"} --browser "$BROWSER" --minutes "$MINUTES" || code=$?
+        for f in .coresweep/*/report.md; do [ -f "$f" ] && cat "$f" >> "$GITHUB_STEP_SUMMARY"; done
+        exit "$code"
+    - name: Sign the reports
+      if: always() && inputs.attest == 'true'
+      uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      with:
+        subject-path: ${{ inputs.working-directory }}/.coresweep/*/report.json
+    - name: Upload the report
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: coresweep-${{ inputs.browser }}-${{ github.job }}
+        path: ${{ inputs.working-directory }}/.coresweep/
+        include-hidden-files: true
+        if-no-files-found: ignore

@@ -1,0 +1,19 @@
+# Changelog
+
+## 0.1.0
+
+First release.
+
+- Autonomous sweeps of web apps in Chromium, Firefox and WebKit with a coverage ledger
+- Android and iOS apps through Appium. iOS support has not been tested on a Mac yet.
+- Sweeps close dialogs and consent banners that cover a page, press Enter in fields without a button, and find controls that only show under the mouse
+- Forms with an email field and a neutral button such as "Save" are submitted. Use an app instance that cannot reach real mailboxes.
+- Set-up screens and wizards that need no server are filled in and passed, so the app behind them is tested too. At most five controls behind a form that sends data are tried, because each one submits the form again.
+- A run that loses its Android device, or fails to reach or operate a control, ends as incomplete
+- An app that starts with a sign-in is reported as incomplete until a test session is configured
+- YAML scenarios with self-healing targets and export to Playwright Test
+- Safety policy for controls and requests
+- Container sandbox without internet access
+- MCP server, agent skill and Claude Code plugin
+- Reports as HTML, Markdown, JSON, JUnit and SARIF
+- GitHub Action

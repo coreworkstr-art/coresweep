@@ -1,0 +1,14 @@
+{
+  "name": "coresweep",
+  "version": "0.1.0",
+  "description": "End-to-end tests for web and mobile apps that account for every control",
+  "author": { "name": "CoreSweep contributors" },
+  "license": "Apache-2.0",
+  "keywords": ["testing", "e2e", "accessibility", "playwright", "appium"],
+  "mcpServers": {
+    "coresweep": {
+      "command": "npx",
+      "args": ["-y", "coresweep@0.1.0", "mcp"]
+    }
+  }
+}

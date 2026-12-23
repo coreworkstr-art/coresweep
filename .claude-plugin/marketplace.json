@@ -1,0 +1,12 @@
+{
+  "name": "coresweep",
+  "owner": { "name": "CoreSweep contributors" },
+  "description": "The CoreSweep plugin for Claude Code",
+  "plugins": [
+    {
+      "name": "coresweep",
+      "source": "./",
+      "description": "End-to-end tests for web and mobile apps that account for every control"
+    }
+  ]
+}

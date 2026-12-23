@@ -1,0 +1,24 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: For vulnerabilities, use "Report a vulnerability" on the Security tab instead.
+  - type: textarea
+    attributes:
+      label: What happened
+      description: Include the command and its output. Remove private data.
+    validations: { required: true }
+  - type: textarea
+    attributes:
+      label: What you expected
+    validations: { required: true }
+  - type: textarea
+    attributes:
+      label: Smallest page or app that shows it
+  - type: textarea
+    attributes:
+      label: Output of "npx coresweep doctor"
+      render: text
+    validations: { required: true }
