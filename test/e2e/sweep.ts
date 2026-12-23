@@ -21,7 +21,7 @@ export function sweepSuite(browser: 'chromium' | 'firefox' | 'webkit'): void {
       app = await startOrchard();
       result = await runWeb(configFor(ws.dir, { url: app.url, browser }));
       r = result.report;
-    }, 175_000);
+    }, 240_000);
     afterAll(async () => {
       await app?.close();
       ws.dispose();

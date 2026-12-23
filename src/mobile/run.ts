@@ -1,16 +1,28 @@
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
+import { PNG } from 'pngjs';
 import { sha256, squash } from '../core/identity.js';
 import { Ledger, NOT_OPERATED, NOT_REPEATED, SAMPLED } from '../core/ledger.js';
 import { decide, riskOfText } from '../core/policy.js';
 import { redact } from '../core/redact.js';
 import type { Config, ElementRecord, Finding, LedgerEntry, ScenarioResult, Status, Step } from '../core/schema.js';
-import { writeReports } from '../report/index.js';
-import { assemble, loadScenarios, newRunId, type RunOptions, type RunResult, TargetError } from '../run.js';
+import { assemble, finish, loadScenarios, newRunDir, type RunOptions, type RunResult, TargetError } from '../run.js';
 import { actionText, expand, type Scenario, type Target, targetText } from '../scenario/schema.js';
 import { extremeValue, validValue } from '../web/values.js';
 import { Device } from './driver.js';
-import { boxOf, controlsOf, type MobileControl, overlap, screenName, scrollArea, signature, type UiNode, walk } from './source.js';
+import {
+  type Box,
+  boxOf,
+  controlsOf,
+  fieldBoxes,
+  type MobileControl,
+  overlap,
+  screenName,
+  scrollArea,
+  signature,
+  type UiNode,
+  walk,
+} from './source.js';
 import { emulators, ensureAppium } from './tools.js';
 
 type RawFinding = Omit<Finding, 'id' | 'occurrences'>;
@@ -106,9 +118,8 @@ export class MobileExplorer {
 
   async #report(f: Omit<RawFinding, 'evidence'>, shot = true): Promise<void> {
     const evidence: string[] = [];
-    // Screens with a filled password field are never photographed.
     if (shot) {
-      const png = await this.device.screenshot().catch(() => undefined);
+      const png = await photo(this.device);
       if (png) {
         const name = `${sha256(JSON.stringify([f.rule, f.title, f.screen, f.elementId])).slice(0, 12)}.png`;
         writeFileSync(join(this.dir, 'evidence', name), png);
@@ -621,7 +632,7 @@ export async function runMobileScenario(
   }
   const evidence: string[] = [];
   if (error && !secrets.size) {
-    const png = await device.screenshot().catch(() => undefined);
+    const png = await photo(device);
     if (png) {
       const name = `scenario-${sha256(file + s.name).slice(0, 12)}.png`;
       mkdirSync(join(dir, 'evidence'), { recursive: true });
@@ -644,6 +655,32 @@ export async function runMobileScenario(
   };
 }
 
+/** Paints over input fields. The boxes are in points on iOS and in pixels on Android. */
+export function maskFields(png: Buffer, boxes: Box[], scale: number): Buffer {
+  const img = PNG.sync.read(png);
+  for (const b of boxes) {
+    const [x1, y1] = [Math.max(0, Math.floor(b.x * scale)), Math.max(0, Math.floor(b.y * scale))];
+    const x2 = Math.min(img.width, Math.ceil((b.x + b.width) * scale));
+    const y2 = Math.min(img.height, Math.ceil((b.y + b.height) * scale));
+    for (let y = y1; y < y2; y += 1) for (let x = x1; x < x2; x += 1) img.data.set([255, 0, 255, 255], (y * img.width + x) * 4);
+  }
+  return PNG.sync.write(img);
+}
+
+/** A screenshot without the content of input fields, or none at all if they cannot be located. */
+async function photo(device: Device): Promise<Buffer | undefined> {
+  try {
+    const boxes = fieldBoxes(await device.source(), device.platform);
+    const png = await device.screenshot();
+    if (!boxes.length) return png;
+    const { width, height } = PNG.sync.read(png);
+    const scale = device.platform === 'ios' ? Math.min(width, height) / Math.min(device.size.width, device.size.height) : 1;
+    return maskFields(png, boxes, scale);
+  } catch {
+    return undefined;
+  }
+}
+
 export async function runMobile(config: Config, opts: RunOptions = {}): Promise<RunResult> {
   const m = config.mobile;
   if (!m)
@@ -657,10 +694,8 @@ export async function runMobile(config: Config, opts: RunOptions = {}): Promise<
   const started = Date.now();
   const log = opts.log ?? (() => {});
   const explore = opts.explore ?? true;
-  const dir = resolve(config.output, opts.runId ?? newRunId());
   const list = (opts.scenarios ?? true) ? loadScenarios(config.scenarios, opts.tag) : [];
   if (!explore && !list.length) throw new TargetError(`No scenarios found in ${config.scenarios}`);
-  mkdirSync(dir, { recursive: true });
 
   if (m.platform === 'android' && !m.device) {
     // Never pick a phone on its own: the run clears app data and cuts the network.
@@ -673,6 +708,7 @@ export async function runMobile(config: Config, opts: RunOptions = {}): Promise<
       );
     m.device = only;
   }
+  const dir = newRunDir(config.output, opts.runId);
   const stopServer = await ensureAppium(m, log);
   let device: Device | undefined;
   const ledger = new Ledger();
@@ -719,7 +755,5 @@ export async function runMobile(config: Config, opts: RunOptions = {}): Promise<
     config.failOn,
     !explore,
   );
-  writeReports(report, dir);
-  writeFileSync(resolve(config.output, 'latest.json'), JSON.stringify({ dir: basename(dir) }));
-  return { report, dir };
+  return finish(config.output, dir, report);
 }

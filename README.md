@@ -55,7 +55,7 @@ steps:
       browser: all
 ```
 
-The result appears in the job summary, and the full report is attached to the run.
+The result appears in the job summary, and the full report is attached to the run. It contains screenshots of your app, and in a public repository anyone can download it.
 
 ## How a sweep works
 
@@ -155,11 +155,12 @@ If Windows Smart App Control blocks Firefox or WebKit, use `coresweep sandbox`. 
 > [!IMPORTANT]
 > Test disposable environments. The safety policy is a strong safeguard, but it reads labels and requests and can misjudge one.
 
-- By default CoreSweep only tests apps on your computer. Other hosts need a person to confirm them at a terminal.
+- By default CoreSweep only tests apps on your computer. Other hosts need a person to confirm them at a terminal, and so does a project configuration that loosens the safety policy.
 - Controls that look like they delete, pay, send or sign out are not pressed. Requests that would do so are aborted, whatever the label said.
 - `coresweep sandbox` runs your app and the browser in containers without internet access.
 - Text from the tested page is marked as data for your assistant, and secrets are removed from reports.
-- Releases carry build attestations. `coresweep verify` detects files changed after installation.
+- CoreSweep has no telemetry. It sends nothing about you or your app anywhere.
+- Releases carry build attestations and fix every dependency by hash. CoreSweep refuses to start when its installed files were changed.
 
 The [threat model](docs/threat-model.md) covers the controls, their tests and their limits. Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
@@ -169,6 +170,6 @@ The repository contains an app with 102 listed controls, 16 seeded bugs and a se
 
 ## Contributing
 
-[CONTRIBUTING.md](CONTRIBUTING.md) explains the setup. [Design decisions](docs/decisions.md) explains why things are the way they are.
+[CONTRIBUTING.md](CONTRIBUTING.md) explains the setup, and [SUPPORT.md](SUPPORT.md) tells you where to ask. [Design decisions](docs/decisions.md) explains why things are the way they are.
 
 Licensed under [Apache-2.0](LICENSE).

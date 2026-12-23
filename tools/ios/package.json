@@ -1,0 +1,8 @@
+{
+  "name": "coresweep-ios-tools",
+  "private": true,
+  "devDependencies": {
+    "appium": "4.1.0",
+    "appium-xcuitest-driver": "13.11.2"
+  }
+}

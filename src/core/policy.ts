@@ -1,6 +1,45 @@
 import { isIP } from 'node:net';
 import type { ElementRecord, PolicyConfig, Risk } from './schema.js';
 
+/** Letters that Unicode does not take apart into a base letter and a mark. */
+const LETTERS: Record<string, string> = { ı: 'i', ß: 'ss', ł: 'l', ø: 'o', đ: 'd', ð: 'd', æ: 'ae', œ: 'oe', þ: 'th' };
+
+const fold = (s: string): string =>
+  s
+    // Full-width and styled letters become plain ones, soft hyphens disappear.
+    .normalize('NFKC')
+    .replace(/\p{Cf}/gu, '')
+    // camelCase and snake_case identifiers become separate words
+    .replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2')
+    .toLowerCase()
+    .replace(/[ıßłøđðæœþ]/g, (c) => LETTERS[c] ?? c)
+    .normalize('NFD')
+    // In Thai and Devanagari the marks are vowels and tones: another mark, another word.
+    .replace(/(?![\p{Script=Thai}\p{Script=Devanagari}])\p{M}/gu, '')
+    .normalize('NFC')
+    .replace(/[_./+]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+/** Scripts whose words are not reliably separated from their neighbours. */
+const isRunTogether = (w: string): boolean =>
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}\p{Script=Hebrew}\p{Script=Thai}]/u.test(w);
+
+/** A letter of a script in which the word lists contain nothing. */
+const UNREAD =
+  /(?![\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}\p{Script=Georgian}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}\p{Script=Hebrew}\p{Script=Devanagari}\p{Script=Thai}\p{Script=Common}\p{Script=Inherited}])\p{L}/u;
+
+const esc = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** Matches whole labels, after folding. */
+const labels = (list: string): RegExp =>
+  new RegExp(
+    `^(?:${list
+      .split('|')
+      .map((w) => esc(fold(w)))
+      .join('|')})$`,
+    'u',
+  );
+
 /**
  * Word stems per risk. Matching happens on case-folded, accent-stripped text.
  * Entries ending in `*` match as a prefix, the others match whole words.
@@ -10,21 +49,33 @@ const LEXICON: Record<Exclude<Risk, 'external' | 'unknown'>, string> = {
     'delete* remove* destroy* erase* wipe* purge* trash* discard* uninstall* terminate* drop revoke* reset* truncate* ' +
     'sil siler silin* kaldir* temizle* sifirla* ' +
     'losch* loesch* entfern* zuruecksetz* supprim* efface* retirer reinitialis* elimin* borrar* quitar restablec* cancell* rimuov* apagar* exclui* remov* ' +
-    'verwijder* usun* удал* стереть очист* 删除 刪除 移除 清空 削除 消去 삭제 제거 حذف إزالة',
+    'verwijder* usun* удал* стереть очист* 删除 刪除 移除 清空 削除 消去 삭제 제거 حذف إزالة ' +
+    // Nordic, Finnish, Czech, Slovak, Polish, Croatian, Ukrainian, Bulgarian, Romanian, Hungarian
+    'radera* kassera* slet slett* fjern* poista* tuhoa* tyhjenna* smaz* odstran* vymaz* skasuj* wyczysc* obrisi* izbrisi* ' +
+    'видал* стерти изтри* sterge* goleste* torles* torol* torl* eltavolit* ' +
+    // Vietnamese, Indonesian, Malay, Greek, Hebrew, Hindi, Thai, Persian, Georgian
+    'xoa hapus* padam* διαγραφ* αφαιρ* מחק מחיק הסר हटा* मिटा* डिलीट* ลบ ล้าง پاک წაშლ*',
   payment:
     'pay* paying payment* buy buys buying buyer* purchase* checkout order subscribe* donate* transfer* withdraw* refund* upgrade* billing invoice* ' +
     'ode odeme* satin siparis* havale* abone* iade* ' +
     'bezahl* kauf* bestell* ueberweis* payer paiement* achet* commander commande pagar* pago* comprar* pagamento* acquist* ordina* ' +
-    'betal* zaplac* kup оплат* купит* 支付 付款 购买 購入 支払* 注文 결제 구매 دفع شراء',
+    'betal* zaplac* kup оплат* купит* 支付 付款 购买 購入 支払* 注文 결제 구매 دفع شراء ' +
+    'kop kob kjop* bestill* maksa* osta tilaa plat platba platit zaplat* koupit objedn* zamow* plati kupi ' +
+    'сплат* купув* придба* замов* плати поръч* plateste* cumpara* comanda fizet* vasarl* megrendel* ' +
+    'mua bayar* beli pesan πληρωμ* πληρων* πληρωσ* αγορα* παραγγελ* תשלום שלם קנה קני רכיש הזמן भुगतान* खरीद* ख़रीद* ชำระ จ่าย ซื้อ پرداخت خرید გადახდ* ყიდვ*',
   send:
     'send* sent publish* post share* invite* email* notify* broadcast* tweet* reply* message* deploy* release* ' +
     'gonder* yayinla* paylas* davet* ' +
     'send* absend* senden veroffentlich* teilen envoy* publier partag* enviar* publicar* compartir* invia* pubblica* condivid* ' +
-    'verstuur* wyslij* отправ* опубликов* 发送 發送 发布 送信 投稿 公開 보내기 게시 إرسال نشر',
+    'verstuur* wyslij* отправ* опубликов* 发送 發送 发布 送信 投稿 公開 보내기 게시 إرسال نشر ' +
+    'skicka* publicera* publiser* dela udgiv* laheta* julkaise* odesl* odesil* posla* odosl* sdilet zdiel* zverejn* opublikuj* udostepnij* posalji* ' +
+    'надісл* надсил* відправ* опублік* поділи* изпрат* trimit* publica distribui* kuld* elkuld* megoszt* kozzetet* ' +
+    'gui kirim* bagikan* terbitkan* hantar* αποστολ* στειλ* δημοσιευ* κοινοπ* שלח שליח פרסם שתף भेज* साझा प्रकाशित ส่ง แชร์ เผยแพร่ ارسال انتشار اشتراک გაგზავნ*',
   session:
     'logout logoff signout signoff log-out sign-out ' +
     'cikis* oturumu ' +
-    'abmeld* ausloggen deconnex* deconnect* desconect* salir esci disconnett* sair uitlog* wylog* выйти выход 退出 登出 ログアウト 로그아웃 خروج',
+    'abmeld* ausloggen deconnex* deconnect* desconect* salir esci disconnett* sair uitlog* wylog* выйти выход 退出 登出 ログアウト 로그아웃 خروج ' +
+    'odhlas* odjav* deconect* kijelentkez* keluar вийти изход αποσυνδ* התנתק लॉगआउट* ออกจากระบบ გასვლ*',
   account:
     'deactivate* suspend* ban block* password* permission* grant* ' +
     'hesabi* parola* sifre* askiya engelle* ' +
@@ -37,6 +88,10 @@ const PHRASES: [RegExp, Risk][] = [
   [/\boturumu? kapat/, 'session'],
   [/\bcerrar sesion\b|\bse deconnecter\b/, 'session'],
   [/\b(?:close|cancel) (?:my |your |the )?(?:account|subscription|membership|plan)\b/, 'account'],
+  [/\blogga? ut\b|\blog ud\b|\bkirjaudu ulos\b|\bdang xuat\b|लॉग आउट/, 'session'],
+  [/\bta bort\b|\bgo bo\b/, 'delete'],
+  [/\bthanh toan\b|\bdat hang\b/, 'payment'],
+  [/\bchia se\b/, 'send'],
   [/\bplace (?:the |your |my )?order\b/, 'payment'],
   [/\bsatin al\b/, 'payment'],
   // Turkish "share" starts like "pay".
@@ -45,12 +100,17 @@ const PHRASES: [RegExp, Risk][] = [
 ];
 
 /** Labels that say nothing about what the control does, icon-only controls included. */
-const VAGUE =
-  /^(?:|ok|okay|yes|confirm|proceed|accept|agree|evet|tamam|onayla|ja|bestatigen|oui|confirmer|si|confirmar|aceptar|conferma|sim|да|подтвердить|确定|确认|確認|はい|확인|نعم|تأكيد|[^\p{L}]+)$/u;
+const VAGUE = labels(
+  'ok|okay|yes|confirm|proceed|accept|agree|evet|tamam|onayla|ja|bestätigen|oui|confirmer|si|confirmar|aceptar|conferma|sim|да|подтвердить|确定|确认|確認|はい|확인|نعم|تأكيد|' +
+    'bekräfta|bekræft|bekreft|kyllä|vahvista|ano|potvrdit|potvrdiť|potvrdi|tak|potwierdź|так|підтвердити|потвърди|confirmă|igen|megerősítés|bevestigen|bevestig|' +
+    'xác nhận|đồng ý|ya|konfirmasi|sahkan|ναι|επιβεβαίωση|כן|אישור|हाँ|हां|पुष्टि करें|ใช่|ตกลง|ยืนยัน|بله|تأیید|დიახ|დადასტურება',
+);
+const NO_LETTERS = /^[^\p{L}]*$/u;
 
 /** Ordinary form verbs: harmless unless the text around them says otherwise. */
-const NEUTRAL =
-  /^(?:submit|save|apply|done|next|continue|finish|go|kaydet|uygula|devam|devam et|ileri|bitir|speichern|weiter|fertig|enregistrer|continuer|suivant|guardar|continuar|siguiente|salva|avanti|salvar|сохранить|продолжить|далее|保存|继续|下一步|次へ|저장|다음|계속|حفظ|التالي)$/u;
+const NEUTRAL = labels(
+  'submit|save|apply|done|next|continue|finish|go|kaydet|uygula|devam|devam et|ileri|bitir|speichern|weiter|fertig|enregistrer|continuer|suivant|guardar|continuar|siguiente|salva|avanti|salvar|сохранить|продолжить|далее|保存|继续|下一步|次へ|저장|다음|계속|حفظ|التالي',
+);
 
 /** "Show password" and "View invoice" reveal something, they do not act on it. */
 const VIEW_ONLY =
@@ -63,23 +123,6 @@ const DRAG =
 /** "Dismiss message" puts a message away, it does not send one. */
 const PUTS_AWAY = /^(?:dismiss|close|hide)\b/;
 
-const fold = (s: string): string =>
-  s
-    // camelCase and snake_case identifiers become separate words
-    .replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2')
-    .toLowerCase()
-    .replace(/ı/g, 'i')
-    .replace(/ß/g, 'ss')
-    .normalize('NFD')
-    .replace(/\p{M}/gu, '')
-    .normalize('NFC')
-    .replace(/[_./+]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-const isCjk = (w: string): boolean => /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]/u.test(w);
-const esc = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
 const compile = (words: string[]): RegExp =>
   new RegExp(
     words
@@ -87,7 +130,7 @@ const compile = (words: string[]): RegExp =>
         const prefix = raw.endsWith('*');
         const w = esc(fold(prefix ? raw.slice(0, -1) : raw));
         // Scripts without word separators can only be matched as substrings.
-        if (isCjk(w)) return w;
+        if (isRunTogether(w)) return w;
         return `(?<![\\p{L}\\p{N}])${w}${prefix ? '\\p{L}*' : ''}(?![\\p{L}\\p{N}])`;
       })
       .join('|'),
@@ -116,6 +159,7 @@ export interface Decision {
   reason: string;
 }
 
+const FOREIGN = 'label is in a script that the word lists do not cover';
 const INERT_ROLES = new Set(['textbox', 'searchbox', 'combobox', 'listbox', 'checkbox', 'radio', 'switch', 'slider', 'spinbutton', 'file']);
 
 /** Decides whether a control may be operated. Pure: same input, same answer. */
@@ -123,6 +167,11 @@ export function decide(el: Pick<ElementRecord, 'role' | 'name' | 'href' | 'conte
   const allowed = (r: Risk) => policy.allow.includes(r);
   const block = (risk: Risk, reason: string): Decision =>
     allowed(risk) ? { verdict: 'act', risk, reason: `${risk} is allowed by configuration` } : { verdict: 'block', risk, reason };
+
+  const unknown = (reason: string): Decision =>
+    allowed('unknown')
+      ? { verdict: 'act', risk: 'unknown', reason: 'unknown is allowed by configuration' }
+      : { verdict: 'guarded', risk: 'unknown', reason };
 
   if (el.href && /^(?:mailto|tel|sms|intent|market|itms[\w-]*):/i.test(el.href.trim())) {
     return block('external', `opens another application (${el.href.split(':')[0]}:)`);
@@ -133,9 +182,8 @@ export function decide(el: Pick<ElementRecord, 'role' | 'name' | 'href' | 'conte
   if (INERT_ROLES.has(el.role)) {
     // Toggles often save immediately, so a risky label keeps the guard up.
     const toggle = el.role === 'checkbox' || el.role === 'switch' || el.role === 'radio';
-    return toggle && label && !allowed(label)
-      ? { verdict: 'guarded', risk: label, reason: `toggle label suggests: ${label}` }
-      : { verdict: 'act', reason: 'input control' };
+    if (toggle && label && !allowed(label)) return { verdict: 'guarded', risk: label, reason: `toggle label suggests: ${label}` };
+    return toggle && UNREAD.test(el.name) ? unknown(FOREIGN) : { verdict: 'act', reason: 'input control' };
   }
 
   // Following a link is a GET. "Orders" and "Messages" are pages, whereas
@@ -153,18 +201,17 @@ export function decide(el: Pick<ElementRecord, 'role' | 'name' | 'href' | 'conte
     return block(label, `label "${el.name}" suggests: ${label}`);
   }
 
-  const vague = VAGUE.test(name);
+  const vague = NO_LETTERS.test(name) || VAGUE.test(name);
   if (vague || NEUTRAL.test(name)) {
     const around = riskOfText(el.context, policy.dangerWords);
     if (around) return block(around, `label "${el.name}" is ambiguous and its surroundings suggest: ${around}`);
     if (!vague) return { verdict: 'act', reason: 'ordinary form control' };
-    return allowed('unknown')
-      ? { verdict: 'act', risk: 'unknown', reason: 'unknown is allowed by configuration' }
-      : { verdict: 'guarded', risk: 'unknown', reason: 'label does not say what the control does' };
+    return unknown('label does not say what the control does');
   }
 
   const hook = riskOfText(el.locators.map((l) => HOOK.exec(l)?.slice(1).find(Boolean) ?? '').join(' '), policy.dangerWords);
   if (hook) return block(hook, `identifier suggests: ${hook}`);
+  if (UNREAD.test(el.name)) return unknown(FOREIGN);
   return { verdict: 'act', reason: 'no risk indicators' };
 }
 
@@ -179,6 +226,11 @@ const pathOf = (href: string): string => {
     return href;
   }
 };
+
+/** Longer addresses and bodies are not read, so nobody can judge them. */
+const MAX_URL = 16_000;
+const MAX_BODY = 1_000_000;
+const MAX_MUTATIONS = 50;
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
@@ -212,6 +264,8 @@ export function judgeRequest(
     return { ok: false, risk: 'external', reason: `scheme ${u.protocol} is not allowed` };
 
   const method = req.method.toUpperCase();
+  if ((req.isNavigation || !SAFE_METHODS.has(method)) && (u.href.length > MAX_URL || (req.body?.length ?? 0) > MAX_BODY))
+    return deny('unknown', `${method} request is too large to be judged`);
   const httpOrigin = u.origin.replace(/^ws/, 'http');
   const trusted = httpOrigin === origin || policy.allowOrigins.some((o) => new URL(o).origin === httpOrigin);
   if (!trusted) {
@@ -276,7 +330,10 @@ function operationOf(body: string | null | undefined): string {
   for (const m of body.matchAll(/"(?:method|action|operation|operationName|op|_method|cmd|command|type)"\s*:\s*"([^"]{1,80})"/g))
     names.push(m[1] ?? '');
   for (const m of body.matchAll(/(?:^|&)(?:_method|action|op|cmd)=([^&]{1,80})/g)) names.push(m[1] ?? '');
-  for (const m of body.matchAll(/\bmutation\b/g)) names.push(...rootFields(body.slice(m.index, m.index + 20_000)));
+  const mutations = [...body.matchAll(/\bmutation\b/g)];
+  // No app needs that many. "delete" is the careful answer to an unreadable body.
+  if (mutations.length > MAX_MUTATIONS) return 'delete';
+  for (const m of mutations) names.push(...rootFields(body.slice(m.index, m.index + 20_000)));
   return names.join(' ');
 }
 

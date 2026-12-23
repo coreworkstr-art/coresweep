@@ -70,9 +70,30 @@ function isTopLevel(r: Request): boolean {
   }
 }
 
+/** Browsers that run without the protection of their own sandbox. */
+const exposed = new WeakSet<Browser>();
+export const NO_BROWSER_SANDBOX =
+  'This system does not let Chromium use its own sandbox, so it ran without one. Use "coresweep sandbox" for apps you do not trust.';
+export const lacksSandbox = (b: Browser): boolean => exposed.has(b);
+
+async function start(browser: Config['browser'], headless: boolean): Promise<Browser> {
+  if (browser !== 'chromium') return pw[browser].launch({ headless });
+  // Playwright switches the sandbox of Chromium off unless told otherwise. In
+  // the runner container the container itself takes its place.
+  const contained = process.env.CORESWEEP_ISOLATION === 'container';
+  try {
+    return await pw.chromium.launch({ headless, chromiumSandbox: !contained });
+  } catch (e) {
+    if (contained || !/sandbox/i.test(String(e))) throw e;
+    const b = await pw.chromium.launch({ headless, chromiumSandbox: false });
+    exposed.add(b);
+    return b;
+  }
+}
+
 export async function launch(config: Pick<Config, 'browser'>, headed = false): Promise<Browser> {
   try {
-    return await pw[config.browser].launch({ headless: !headed });
+    return await start(config.browser, !headed);
   } catch (e) {
     if (/Executable doesn't exist|playwright install/.test(String(e))) {
       throw new Error(`The ${config.browser} browser is not installed. Run: npx playwright install ${config.browser}`);

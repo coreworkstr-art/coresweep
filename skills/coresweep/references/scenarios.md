@@ -72,4 +72,4 @@ Every step waits for its target, so there is no `sleep`.
 
 ## Safety
 
-Scenarios obey the same policy as a sweep. A step that would buy, delete or send something fails with the name of the risk category. A person can allow that category in `coresweep.config.json` for a disposable test account.
+Scenarios obey the same policy as a sweep. A step that would buy, delete or send something fails with the name of the risk category. A person can allow that category in `coresweep.config.json` for a disposable test account and confirm it with `npx coresweep approve`.

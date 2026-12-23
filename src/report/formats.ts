@@ -15,7 +15,8 @@ const md = (s: string): string =>
     .replace(/[&<>]/g, (c) => `&#${c.charCodeAt(0)};`)
     .replace(/([\\`*_{}[\]()#|~!])/g, '\\$1')
     .replace(/@/g, '@\u200b')
-    .replace(/(https?):\/\//gi, '$1:\u200b//');
+    .replace(/(https?):\/\//gi, '$1:\u200b//')
+    .replace(/\bwww\./gi, 'www\u200b.');
 
 export const elementLabel = (r: Report, f: Finding): string => {
   const e = f.elementId && r.entries.find((x) => x.element.id === f.elementId)?.element;

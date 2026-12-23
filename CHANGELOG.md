@@ -12,7 +12,9 @@ First release.
 - A run that loses its Android device, or fails to reach or operate a control, ends as incomplete
 - An app that starts with a sign-in is reported as incomplete until a test session is configured
 - YAML scenarios with self-healing targets and export to Playwright Test
-- Safety policy for controls and requests
+- Safety policy for controls and requests, with word lists for more than 25 languages
+- A project configuration that loosens the policy needs a person's approval (`coresweep approve`)
+- Every dependency, the runner image and Appium are fixed by hash, and changed installations refuse to start
 - Container sandbox without internet access
 - MCP server, agent skill and Claude Code plugin
 - Reports as HTML, Markdown, JSON, JUnit and SARIF

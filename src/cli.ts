@@ -2,8 +2,30 @@
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { parseArgs } from 'node:util';
-import { connectEditor, doctor, EDITORS, type Editor, exportTests, initProject, latestDir, readReport, verifyInstall } from './commands.js';
-import { authorizedHosts, authorizeHost, ConfigError, loadConfig } from './config.js';
+import {
+  connectEditor,
+  doctor,
+  EDITORS,
+  type Editor,
+  exportTests,
+  initProject,
+  latestDir,
+  readReport,
+  requireIntact,
+  verifyInstall,
+} from './commands.js';
+import {
+  approvePolicy,
+  authorizedHosts,
+  authorizeHost,
+  ConfigError,
+  isApproved,
+  loadConfig,
+  loosened,
+  policyHash,
+  requireApproval,
+} from './config.js';
+import { redact, secretsIn } from './core/redact.js';
 import { type Report, STATUSES } from './core/schema.js';
 import { compare } from './export.js';
 import { VERSION } from './version.js';
@@ -30,6 +52,7 @@ Setup
   authorize <host>       confirm that you may test a remote host
 
 Security and integration
+  approve                agree to a project configuration that loosens the safety policy
   verify                 compare the installed files with the release manifest
   mcp                    serve AI assistants over stdio
 
@@ -104,7 +127,7 @@ async function main(argv: string[]): Promise<number> {
     return v.help ? 0 : 2;
   }
   const log = (l: string) => {
-    if (!v.quiet) console.log(plain(l));
+    if (!v.quiet) console.log(plain(redact(l, secretsIn(process.env))));
   };
   const minutes = v.minutes === undefined ? undefined : Number(v.minutes);
   if (minutes !== undefined && !(minutes > 0)) throw new ConfigError('--minutes needs a positive number');
@@ -113,7 +136,14 @@ async function main(argv: string[]): Promise<number> {
     if (minutes) c.budget.maxMinutes = minutes;
     return c;
   };
+  /** For commands that operate an app. */
+  const loadApproved = (extra: Record<string, unknown> = {}) => {
+    const c = load(extra);
+    requireApproval(cwd, c);
+    return c;
+  };
 
+  if (['run', 'test', 'mobile', 'sandbox', 'mcp'].includes(cmd)) requireIntact();
   switch (cmd) {
     case 'run':
     case 'test': {
@@ -121,7 +151,7 @@ async function main(argv: string[]): Promise<number> {
       const browsers = v.browser === 'all' ? ['chromium', 'firefox', 'webkit'] : [v.browser];
       let code = 0;
       for (const b of browsers) {
-        const c = load({ ...(args[0] ? { url: args[0] } : {}), ...(b ? { browser: b } : {}) });
+        const c = loadApproved({ ...(args[0] ? { url: args[0] } : {}), ...(b ? { browser: b } : {}) });
         const { report, dir } = await runWeb(c, {
           authorized: authorizedHosts(),
           explore: cmd === 'run',
@@ -138,7 +168,7 @@ async function main(argv: string[]): Promise<number> {
     }
     case 'mobile': {
       const { runMobile } = await import('./mobile/run.js');
-      const { report, dir } = await runMobile(load(), { scenarios: !v['no-scenarios'], tag: v.tag, log });
+      const { report, dir } = await runMobile(loadApproved(), { scenarios: !v['no-scenarios'], tag: v.tag, log });
       console.log(summary(report, dir));
       return report.verdict === 'pass' ? 0 : 1;
     }
@@ -146,7 +176,7 @@ async function main(argv: string[]): Promise<number> {
       const { runSandbox } = await import('./sandbox/run.js');
       return runSandbox(
         cwd,
-        load(),
+        loadApproved(),
         {
           image: v.image,
           dockerfile: v.dockerfile,
@@ -241,6 +271,36 @@ async function main(argv: string[]): Promise<number> {
         return 2;
       }
       console.log(`${authorizeHost(host)} is authorised on this computer.`);
+      return 0;
+    }
+    case 'approve': {
+      const c = load();
+      const list = loosened(c);
+      if (!list.length) {
+        console.log('The configuration does not loosen the safety policy. There is nothing to approve.');
+        return 0;
+      }
+      if (isApproved(cwd, c)) {
+        console.log('This configuration is already approved.');
+        return 0;
+      }
+      if (!process.stdin.isTTY || !process.stdout.isTTY) {
+        console.error(`approve needs a person at a terminal. In CI set CORESWEEP_APPROVED_POLICY=${policyHash(c)} outside the repository.`);
+        return 2;
+      }
+      const rl = createInterface({ input: process.stdin, output: process.stdout });
+      const answer = await rl.question(
+        plain(
+          `The configuration of this project takes protection away:\n${list.map((l) => `  - ${l}`).join('\n')}\nOnly continue if the app and its data are disposable.\nType "approve" to agree: `,
+        ),
+      );
+      rl.close();
+      if (answer.trim().toLowerCase() !== 'approve') {
+        console.error('Nothing was approved.');
+        return 2;
+      }
+      approvePolicy(cwd, c);
+      console.log('Approved for this project on this computer. Any further loosening has to be approved again.');
       return 0;
     }
     case 'verify': {

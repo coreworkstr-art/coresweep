@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -8,10 +8,11 @@ import { CONFIG_FILE, inside } from './config.js';
 import { type Manifest, type Verification, verifyTree } from './core/integrity.js';
 import { BROWSERS, type Config, type Report, reportSchema } from './core/schema.js';
 import { reportToPlaywright, scenarioToPlaywright } from './export.js';
+import { writeInside } from './files.js';
 import { androidSdk, emulators, javaHome, systemImages, toolsDir } from './mobile/tools.js';
 import { loadScenarios } from './run.js';
 import { VERSION } from './version.js';
-import { launch } from './web/session.js';
+import { lacksSandbox, launch } from './web/session.js';
 
 const run = promisify(execFile);
 export const PACKAGE_ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -21,20 +22,16 @@ export function readReport(path: string): Report {
 }
 
 export function latestDir(config: Config): string {
-  const f = join(config.output, 'latest.json');
+  const f = inside(config.output, 'latest.json', 'latest.json');
   if (!existsSync(f)) throw new Error('There is no finished run yet. Start with: coresweep run');
   const { dir } = z.object({ dir: z.string() }).parse(JSON.parse(readFileSync(f, 'utf8')));
   return inside(config.output, dir, 'latest run');
 }
 
 export function exportTests(cwd: string, config: Config, report?: Report): string[] {
-  const out = inside(cwd, join('tests', 'coresweep'), 'tests');
   const files: string[] = [];
   const write = (name: string, text: string) => {
-    mkdirSync(out, { recursive: true });
-    const f = join(out, name);
-    writeFileSync(f, text);
-    files.push(f);
+    files.push(writeInside(cwd, join('tests', 'coresweep', name), text, 'tests'));
   };
   for (const { scenario, file } of loadScenarios(config.scenarios)) {
     write(
@@ -58,7 +55,8 @@ export type Editor = (typeof EDITORS)[number];
 const command = { command: 'npx', args: ['-y', `coresweep@${VERSION}`, 'mcp'] };
 
 /** Adds the server to a JSON settings file and keeps everything else in it. */
-function mergeJson(file: string, key: string, entry: object): string {
+function mergeJson(cwd: string, name: string, key: string, entry: object): string {
+  const file = inside(cwd, name, name);
   let current: Record<string, unknown> = {};
   if (existsSync(file)) {
     try {
@@ -69,8 +67,7 @@ function mergeJson(file: string, key: string, entry: object): string {
   }
   const servers = (current[key] ?? {}) as Record<string, unknown>;
   if (servers.coresweep) return `${file} already lists CoreSweep`;
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, `${JSON.stringify({ ...current, [key]: { ...servers, coresweep: entry } }, null, 2)}\n`);
+  writeInside(cwd, name, `${JSON.stringify({ ...current, [key]: { ...servers, coresweep: entry } }, null, 2)}\n`, name);
   return `Updated ${file}`;
 }
 
@@ -78,15 +75,15 @@ export function connectEditor(cwd: string, editor: Editor): string {
   const json = JSON.stringify({ mcpServers: { coresweep: command } });
   switch (editor) {
     case 'claude':
-      return mergeJson(join(cwd, '.mcp.json'), 'mcpServers', command);
+      return mergeJson(cwd, '.mcp.json', 'mcpServers', command);
     case 'cursor':
-      return mergeJson(join(cwd, '.cursor', 'mcp.json'), 'mcpServers', command);
+      return mergeJson(cwd, join('.cursor', 'mcp.json'), 'mcpServers', command);
     case 'vscode':
-      return mergeJson(join(cwd, '.vscode', 'mcp.json'), 'servers', { type: 'stdio', ...command });
+      return mergeJson(cwd, join('.vscode', 'mcp.json'), 'servers', { type: 'stdio', ...command });
     case 'gemini':
-      return mergeJson(join(cwd, '.gemini', 'settings.json'), 'mcpServers', command);
+      return mergeJson(cwd, join('.gemini', 'settings.json'), 'mcpServers', command);
     case 'zed':
-      return mergeJson(join(cwd, '.zed', 'settings.json'), 'context_servers', command);
+      return mergeJson(cwd, join('.zed', 'settings.json'), 'context_servers', command);
     case 'codex':
       return `Codex: run  codex mcp add coresweep -- npx -y coresweep@${VERSION} mcp`;
     case 'windsurf':
@@ -109,22 +106,23 @@ export function initProject(cwd: string, url: string | undefined, editors: Edito
   const cfg = join(cwd, CONFIG_FILE);
   if (existsSync(cfg)) done.push(`${CONFIG_FILE} exists, left unchanged`);
   else {
-    writeFileSync(
-      cfg,
+    writeInside(
+      cwd,
+      CONFIG_FILE,
       `${JSON.stringify({ $schema: './node_modules/coresweep/schemas/config.schema.json', url: url ?? 'http://localhost:3000', policy: { mode: 'safe', allow: [] } }, null, 2)}\n`,
+      CONFIG_FILE,
     );
     done.push(`Created ${CONFIG_FILE}`);
   }
   const example = join(cwd, 'coresweep', 'scenarios', 'home.yaml');
   if (!existsSync(dirname(example))) {
-    mkdirSync(dirname(example), { recursive: true });
-    writeFileSync(example, EXAMPLE);
+    writeInside(cwd, example, EXAMPLE, 'The example scenario');
     done.push('Created coresweep/scenarios/home.yaml');
   }
-  const ignore = join(cwd, '.gitignore');
+  const ignore = inside(cwd, '.gitignore', '.gitignore');
   const text = existsSync(ignore) ? readFileSync(ignore, 'utf8') : '';
   if (!/^\.coresweep\/?$/m.test(text)) {
-    writeFileSync(ignore, `${text}${text && !text.endsWith('\n') ? '\n' : ''}.coresweep/\n`);
+    writeInside(cwd, ignore, `${text}${text && !text.endsWith('\n') ? '\n' : ''}.coresweep/\n`, '.gitignore');
     done.push('Added .coresweep/ to .gitignore');
   }
   return [...done, ...editors.map((e) => connectEditor(cwd, e))];
@@ -146,11 +144,13 @@ export async function doctor(): Promise<Check[]> {
   add('always', 'Node.js', major >= 24, `${process.versions.node}${major >= 24 ? '' : ', version 24 or newer is required'}`);
   for (const b of BROWSERS) {
     // Launching is the only proof: an installed browser may still be blocked.
-    const error = await launch({ browser: b }).then(
-      (x) => x.close().then(() => ''),
-      (e: Error) => e.message.split('\n')[0] ?? 'failed',
+    await launch({ browser: b }).then(
+      async (x) => {
+        await x.close();
+        add('web', b, true, lacksSandbox(x) ? 'starts, but this system does not allow its sandbox' : 'starts');
+      },
+      (e: Error) => add('web', b, false, e.message.split('\n')[0] ?? 'failed'),
     );
-    add('web', b, !error, error || 'starts');
   }
   const docker = await run('docker', ['info', '--format', '{{.ServerVersion}}'], { timeout: 15_000, windowsHide: true }).then(
     (r) => r.stdout.trim(),
@@ -183,9 +183,13 @@ export async function doctor(): Promise<Check[]> {
     const live = await emulators().catch(() => []);
     add('android', 'Running emulator', live.length > 0, live.join(', ') || 'run: coresweep device start');
   }
-  const appium = existsSync(join(toolsDir(), 'node_modules', 'appium'));
-  add('android', 'Appium', appium, appium ? toolsDir() : 'run: coresweep setup android');
+  const appium = (p: 'android' | 'ios') => {
+    const found = existsSync(join(toolsDir(p), 'node_modules', 'appium'));
+    add(p, 'Appium', found, found ? toolsDir(p) : `run: coresweep setup ${p}`);
+  };
+  appium('android');
   if (process.platform === 'darwin') {
+    appium('ios');
     const sims = await run('xcrun', ['simctl', 'list', 'devices', 'available'], { timeout: 20_000 }).then(
       (r) => (r.stdout.match(/iPhone/g) ?? []).length,
       () => 0,
@@ -197,9 +201,28 @@ export async function doctor(): Promise<Check[]> {
 
 // -------------------------------------------------------------- verify
 
-export async function verifyInstall(root = PACKAGE_ROOT): Promise<Verification> {
+function readManifest(root: string): Manifest {
   const file = join(root, 'integrity.json');
   if (!existsSync(file)) throw new Error('integrity.json is missing. This copy was not built by the release workflow.');
+  return JSON.parse(readFileSync(file, 'utf8')) as Manifest;
+}
+
+export async function verifyInstall(root = PACKAGE_ROOT): Promise<Verification> {
+  const manifest = readManifest(root);
   const { toolsHash } = await import('./mcp.js');
-  return verifyTree(resolve(root), JSON.parse(readFileSync(file, 'utf8')) as Manifest, toolsHash());
+  return verifyTree(resolve(root), manifest, toolsHash());
+}
+
+/**
+ * Runs before every command that operates an app. The tool definitions are
+ * part of the compared files, so loading them is not necessary here.
+ */
+export function requireIntact(root = PACKAGE_ROOT): void {
+  const manifest = readManifest(root);
+  const r = verifyTree(resolve(root), manifest, manifest.tools);
+  if (r.ok) return;
+  const files = [...r.changed, ...r.missing, ...r.added];
+  throw new Error(
+    `The installed files of CoreSweep differ from its manifest (${files.slice(0, 5).join(', ')}${files.length > 5 ? ', ...' : ''}). Install it again. "coresweep verify" lists every difference.`,
+  );
 }

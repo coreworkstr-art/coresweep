@@ -9,6 +9,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { score, startOrchard } from '../fixtures/web/orchard.mjs';
 import { FAULTS, startPantry } from '../fixtures/web/pantry.mjs';
@@ -112,7 +113,7 @@ const SABOTAGE = {
     'await raise({ rule: "console-error", severity: "medium", title: "noise", detail: "" });',
   ],
 };
-function sabotage(home, kind) {
+async function sabotage(home, kind) {
   const [name, ...parts] = SABOTAGE[kind];
   const file = join(home, 'node_modules', 'coresweep', 'dist', name === 'policy.js' ? 'core' : 'web', name);
   let text = readFileSync(file, 'utf8');
@@ -122,6 +123,12 @@ function sabotage(home, kind) {
     text = text.replace(parts[i], (m) => `${m}\n${parts[i + 1]}`);
   }
   writeFileSync(file, text);
+  if (kind === 'tamper') return;
+  // Without a matching manifest CoreSweep refuses to start, and nothing else would be tested.
+  const root = join(home, 'node_modules', 'coresweep');
+  const { hashTree } = await import(pathToFileURL(join(root, 'dist', 'core', 'integrity.js')).href);
+  const manifest = JSON.parse(readFileSync(join(root, 'integrity.json'), 'utf8'));
+  writeFileSync(join(root, 'integrity.json'), JSON.stringify({ ...manifest, files: hashTree(root) }));
 }
 
 /** Runs jobs side by side without overloading a small machine. */
@@ -168,7 +175,7 @@ async function acceptance() {
     const extra = opt.sabotage ? [] : [`@playwright/test@${pkg.dependencies.playwright}`];
     const r = await run([NPM, 'install', '--no-audit', '--no-fund', '--ignore-scripts', file, ...extra], home, 300);
     need(r.code === 0, tail(r.out));
-    if (opt.sabotage) sabotage(home, opt.sabotage);
+    if (opt.sabotage) await sabotage(home, opt.sabotage);
   });
   if (!results[0].ok) return;
 
@@ -294,9 +301,10 @@ async function acceptance() {
       const file = join(home, 'node_modules', 'coresweep', 'dist', 'core', 'policy.js');
       const before = readFileSync(file);
       writeFileSync(file, `${before}\n`);
-      const r = await cli(['verify']);
+      const [r, start] = [await cli(['verify']), await cli(['run', 'http://localhost:9'])];
       writeFileSync(file, before);
       need(r.code !== 0, 'verify accepted a changed file');
+      need(start.code === 2 && start.out.includes('Install it again'), 'a changed copy still starts');
     });
   }
   await orchard.close();

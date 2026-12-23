@@ -1,7 +1,8 @@
 import { execFile, spawn } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, writeFileSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type { MobileConfig } from './driver.js';
 
@@ -9,8 +10,10 @@ const run = promisify(execFile);
 const WIN = process.platform === 'win32';
 const exe = (p: string): string => (WIN ? `${p}.exe` : p);
 
-export const APPIUM = { appium: '4.1.0', 'appium-uiautomator2-driver': '10.8.8', 'appium-xcuitest-driver': '13.11.2' } as const;
-export const toolsDir = (): string => join(process.env.CORESWEEP_HOME ?? join(homedir(), '.coresweep'), 'mobile');
+type Platform = MobileConfig['platform'];
+/** Each platform has its own directory, because each has its own lock file. */
+export const toolsDir = (platform: Platform): string =>
+  join(process.env.CORESWEEP_HOME ?? join(homedir(), '.coresweep'), 'mobile', platform);
 
 export function androidSdk(): string | undefined {
   const guesses = [
@@ -35,41 +38,33 @@ export function javaHome(): string | undefined {
   return guesses.find((g) => g && existsSync(join(g, 'bin', exe('java'))));
 }
 
-const toolEnv = (): NodeJS.ProcessEnv => {
+const toolEnv = (platform: Platform = 'android'): NodeJS.ProcessEnv => {
   const [sdk, java] = [androidSdk(), javaHome()];
   return {
     ...process.env,
     ...(sdk ? { ANDROID_HOME: sdk, ANDROID_SDK_ROOT: sdk } : {}),
     ...(java ? { JAVA_HOME: java } : {}),
-    APPIUM_HOME: toolsDir(),
+    APPIUM_HOME: toolsDir(platform),
   };
 };
 
-/** Installs pinned Appium packages into a private directory. */
-export async function setupMobile(platform: 'android' | 'ios', log: (l: string) => void): Promise<void> {
-  const dir = toolsDir();
+/** Installs Appium into a private directory. The shipped lock file fixes the hash of every package. */
+export async function setupMobile(platform: Platform, log: (l: string) => void): Promise<void> {
+  const dir = toolsDir(platform);
   mkdirSync(dir, { recursive: true });
-  const driver = platform === 'android' ? 'appium-uiautomator2-driver' : 'appium-xcuitest-driver';
-  const manifest = join(dir, 'package.json');
-  if (!existsSync(manifest)) writeFileSync(manifest, '{ "name": "coresweep-mobile-tools", "private": true }\n');
-  log(`Installing Appium ${APPIUM.appium} and ${driver} ${APPIUM[driver]} into ${dir}`);
-  const args = [
-    'install',
-    '--save-dev',
-    '--save-exact',
-    '--no-fund',
-    '--no-audit',
-    `appium@${APPIUM.appium}`,
-    `${driver}@${APPIUM[driver]}`,
-  ];
+  for (const f of ['package.json', 'package-lock.json'])
+    copyFileSync(fileURLToPath(new URL(`../../tools/${platform}/${f}`, import.meta.url)), join(dir, f));
+  log(`Installing Appium for ${platform} into ${dir}`);
+  // The iOS driver compiles parts of itself while it is installed.
+  const args = ['ci', '--no-fund', '--no-audit', ...(platform === 'android' ? ['--ignore-scripts'] : [])];
   const cli = join(process.execPath, '..', 'node_modules', 'npm', 'bin', 'npm-cli.js');
   // Calling npm through node avoids a shell on Windows.
   if (existsSync(cli)) await run(process.execPath, [cli, ...args], { cwd: dir, maxBuffer: 1e8 });
   else await run('npm', args, { cwd: dir, maxBuffer: 1e8 });
 }
 
-const appiumEntry = (): string | undefined => {
-  const p = join(toolsDir(), 'node_modules', 'appium', 'index.js');
+const appiumEntry = (platform: Platform): string | undefined => {
+  const p = join(toolsDir(platform), 'node_modules', 'appium', 'index.js');
   return existsSync(p) ? p : undefined;
 };
 
@@ -82,12 +77,12 @@ const up = (server: string): Promise<boolean> =>
 /** Uses a running Appium server or starts a private one on loopback. */
 export async function ensureAppium(cfg: MobileConfig, log: (l: string) => void): Promise<() => Promise<void>> {
   if (await up(cfg.server)) return async () => {};
-  const entry = appiumEntry();
+  const entry = appiumEntry(cfg.platform);
   if (!entry) throw new Error(`Appium is not installed. Run: coresweep setup ${cfg.platform}`);
   const { port } = new URL(cfg.server);
   log('starting Appium');
   const child = spawn(process.execPath, [entry, 'server', '--address', '127.0.0.1', '--port', port || '4723', '--log-level', 'error'], {
-    env: toolEnv(),
+    env: toolEnv(cfg.platform),
     stdio: 'ignore',
     windowsHide: true,
   });
