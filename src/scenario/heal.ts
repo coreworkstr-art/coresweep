@@ -1,14 +1,17 @@
+import { z } from 'zod';
 import { stableName } from '../core/identity.js';
 
 /** What is remembered about a control after a step succeeded. */
-export interface Fingerprint {
-  role: string;
-  name: string;
-  hook: string;
-  landmark: string;
-  context: string;
-  path: string;
-}
+const fingerprint = z.object({
+  role: z.string(),
+  name: z.string(),
+  hook: z.string(),
+  landmark: z.string(),
+  context: z.string(),
+  path: z.string(),
+});
+export type Fingerprint = z.infer<typeof fingerprint>;
+export const memorySchema = z.record(z.string(), fingerprint);
 
 const words = (s: string): Set<string> =>
   new Set(

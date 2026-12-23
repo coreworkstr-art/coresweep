@@ -87,6 +87,13 @@ const IOS_ROLES: Record<string, string> = {
   Tab: 'tab',
 };
 
+/** Where the screen shows something that a person or a test typed. */
+export const fieldBoxes = (root: UiNode, platform: Platform): Box[] =>
+  walk(root)
+    .filter((n) => ['textbox', 'searchbox'].includes(roleOf(n, platform)) || n.attrs.password === 'true')
+    .map(boxOf)
+    .filter((b): b is Box => b !== undefined);
+
 function roleOf(n: UiNode, platform: Platform): string {
   if (platform === 'ios') return IOS_ROLES[n.type.replace('XCUIElementType', '')] ?? '';
   for (const [re, role] of ANDROID_ROLES) if (re.test(n.type)) return role;

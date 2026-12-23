@@ -41,6 +41,7 @@ runs:
         version="$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version' "$GITHUB_ACTION_PATH/package.json")"
         mkdir -p "$TOOL_DIR"
         npm install --prefix "$TOOL_DIR" --no-audit --no-fund --ignore-scripts "coresweep@$version"
+        (cd "$TOOL_DIR" && npm audit signatures)
         node "$TOOL_DIR/node_modules/playwright/cli.js" install --with-deps $list
     - name: Test
       shell: bash

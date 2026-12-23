@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { PACKAGE_ROOT } from '../commands.js';
-import { ConfigError, inside } from '../config.js';
+import { ConfigError, inside, loosened, policyHash } from '../config.js';
 import type { Config } from '../core/schema.js';
 import { VERSION } from '../version.js';
 
@@ -120,10 +120,12 @@ export function plan(id: string, runner: string, app: string, cwd: string, confi
       `CORESWEEP_AUTHORIZED_HOSTS=${APP_HOST}`,
       '-e',
       'CI=1',
+      // The person's approval is stored on the host, where the container cannot see it.
+      ...(loosened(config).length ? ['-e', `CORESWEEP_APPROVED_POLICY=${policyHash(config)}`] : []),
       '-e',
       `CORESWEEP_PROJECT=${cwd}`,
       ...Object.keys(process.env)
-        .filter((k) => /^CORESWEEP_(?!HOME$|AUTHORIZED_HOSTS$|ISOLATION$|PROJECT$)\w+$/.test(k))
+        .filter((k) => /^CORESWEEP_(?!HOME$|AUTHORIZED_HOSTS$|APPROVED_POLICY$|ISOLATION$|PROJECT$)\w+$/.test(k))
         .flatMap((k) => ['-e', k]),
       runner,
       'run',
@@ -201,6 +203,7 @@ export async function runSandbox(cwd: string, config: Config, o: SandboxOptions,
       '--network',
       p.net,
       ...LOCKDOWN,
+      '--read-only',
       '--entrypoint',
       'node',
       runner,

@@ -34,6 +34,22 @@
 | `policy.thirdParty` | `read` | `block` stops all requests to other origins |
 | `policy.dangerWords` | `[]` | Words that mark a control as destructive in your app |
 
+### Settings that need approval
+
+The configuration file travels with the project, so a cloned repository or a pull request could switch the protection off. These settings only work after a person agreed to them:
+
+- any entry in `policy.allow`
+- entries in `policy.allowOrigins` that are not on this computer
+- `mobile.network` set to `on`
+
+```sh
+npx coresweep approve
+```
+
+The command lists the settings and asks at the terminal. The approval belongs to this directory and exactly these settings. If the project asks for more later, CoreSweep stops and asks again.
+
+In CI, `npx coresweep approve` prints a value for `CORESWEEP_APPROVED_POLICY`. Store it as a variable of the repository, outside the files a pull request can change.
+
 ## Budget
 
 | Key | Default | Meaning |
@@ -66,5 +82,6 @@ Keep `auth.json` out of version control. CoreSweep does not press sign-out contr
 | Variable | Meaning |
 | --- | --- |
 | `CORESWEEP_AUTHORIZED_HOSTS` | Comma-separated hosts that CI may test |
+| `CORESWEEP_APPROVED_POLICY` | Approved settings that loosen the policy, see above |
 | `CORESWEEP_HOME` | Replaces `~/.coresweep` |
 | `CORESWEEP_*` | Values for scenarios, removed from all reports |

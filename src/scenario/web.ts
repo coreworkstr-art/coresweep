@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { AxeBuilder } from '@axe-core/playwright';
 import type { Browser, Locator } from 'playwright';
@@ -7,9 +7,10 @@ import type { Ledger } from '../core/ledger.js';
 import { decide } from '../core/policy.js';
 import { redact } from '../core/redact.js';
 import type { Config, ScenarioResult } from '../core/schema.js';
+import { inside, writeInside } from '../files.js';
 import { type Discovered, inventory } from '../web/explore.js';
 import { Probe, type SeenRequest } from '../web/session.js';
-import { type Fingerprint, heal } from './heal.js';
+import { type Fingerprint, heal, memorySchema } from './heal.js';
 import { type Action, actionText, type Expectation, expand, type Scenario, type Target, targetText } from './schema.js';
 
 const printOf = (d: Discovered): Fingerprint => ({
@@ -73,8 +74,11 @@ export async function runScenario(s: Scenario, file: string, deps: ScenarioDeps)
   const secrets = new Set<string>();
   const { config, origin } = deps;
   const env = deps.env ?? process.env;
-  const memoryFile = join(dirname(file), '.memory', `${basename(file)}.json`);
-  const memory: Record<string, Fingerprint> = existsSync(memoryFile) ? JSON.parse(readFileSync(memoryFile, 'utf8')) : {};
+  const memoryName = join('.memory', `${basename(file)}.json`);
+  const memoryFile = inside(dirname(file), memoryName, 'Scenario memory');
+  const memory: Record<string, Fingerprint> = existsSync(memoryFile)
+    ? (memorySchema.safeParse(JSON.parse(readFileSync(memoryFile, 'utf8'))).data ?? {})
+    : {};
   const learned: Record<string, Fingerprint> = {};
   const healed: string[] = [];
   const touched = new Set<string>();
@@ -329,8 +333,7 @@ export async function runScenario(s: Scenario, file: string, deps: ScenarioDeps)
         }
       }
       if (Object.keys(learned).length && !process.env.CI && JSON.stringify(learned) !== JSON.stringify(memory)) {
-        mkdirSync(dirname(memoryFile), { recursive: true });
-        writeFileSync(memoryFile, `${JSON.stringify(learned, null, 2)}\n`);
+        writeInside(dirname(file), memoryName, `${JSON.stringify(learned, null, 2)}\n`, 'Scenario memory');
       }
     }
   } finally {

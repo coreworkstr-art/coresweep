@@ -1,0 +1,8 @@
+{
+  "name": "coresweep-android-tools",
+  "private": true,
+  "devDependencies": {
+    "appium": "4.1.0",
+    "appium-uiautomator2-driver": "10.8.8"
+  }
+}

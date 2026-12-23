@@ -6,7 +6,7 @@ Works on Windows, macOS and Linux with the Android SDK, a system image and hardw
 
 ```sh
 npx coresweep doctor           # shows what is missing
-npx coresweep setup android    # installs a pinned Appium into ~/.coresweep
+npx coresweep setup android    # installs Appium from a lock file into ~/.coresweep
 npx coresweep device start     # boots a private emulator on port 5580
 ```
 
@@ -38,7 +38,7 @@ npx coresweep setup ios
 
 On the web CoreSweep judges every request. In a native app it cannot see them, so the emulator is offline by default. An app that needs its server will show its offline screens.
 
-`"network": "on"` keeps the connection. Then controls with an unclear effect, such as "Submit", are blocked, because nobody could stop the request. Use it only with a disposable test backend, and let the user make that choice.
+`"network": "on"` keeps the connection. Then controls with an unclear effect, such as "Submit", are blocked, because nobody could stop the request. Use it only with a disposable test backend, and let the user make that choice. The setting needs a person's approval through `npx coresweep approve`.
 
 The iOS simulator shares the network of the Mac and cannot be taken offline.
 

@@ -26,6 +26,8 @@ The end-to-end tests use `dist`, so build first. The container test also needs t
 
 `fixtures/web/pantry.mjs` is an app without known problems and a list of faults that can be added one at a time. The acceptance test expects silence on the clean app and the matching rule for every fault. `test/e2e/field.test.ts` holds the smallest page for each problem CoreSweep once had with an independent app. Add one there when you fix such a problem.
 
-Please open an issue before large changes. For vulnerabilities, follow [SECURITY.md](SECURITY.md).
+Please open an issue before large changes, and follow the [code of conduct](CODE_OF_CONDUCT.md). For vulnerabilities, follow [SECURITY.md](SECURITY.md).
+
+Dependencies are fixed in `npm-shrinkwrap.json`, which is part of the package. The files under `tools` do the same for Appium. When you update Playwright, update the version and digest in `src/sandbox/Dockerfile` as well; a test compares them. [Releasing](docs/releasing.md) describes how a version is published.
 
 By contributing you agree that your work is licensed under Apache-2.0.

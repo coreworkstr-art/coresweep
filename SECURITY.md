@@ -4,6 +4,8 @@
 
 Use "Report a vulnerability" on the Security tab of this repository. The report stays private until a fix is released. Please include the version, the configuration and the smallest page or app that shows the problem.
 
+You get an answer within five working days. Once a report is confirmed, the aim is to release a fix within 30 days, or within seven days if the problem is already being exploited. The advisory names you unless you prefer otherwise.
+
 Only the latest minor version receives fixes.
 
 These count as vulnerabilities:
@@ -22,10 +24,14 @@ A destructive control that CoreSweep did not recognise is a bug worth reporting 
 npm audit signatures                                   # registry signature and provenance
 gh attestation verify coresweep-<version>.tgz --repo OWNER/coresweep \
   --signer-workflow OWNER/coresweep/.github/workflows/build.yml
+gh attestation verify coresweep-<version>.tgz --repo OWNER/coresweep \
+  --predicate-type https://cyclonedx.org/bom           # list of the packages inside
 npx coresweep verify                                   # installed files against the release manifest
 ```
 
-The first two prove where the package came from. `coresweep verify` only detects changes made after installation. Someone who can replace the files can replace the check as well.
+The first three prove where the package came from. `coresweep verify` only detects changes made after installation, and the same comparison runs before every test. Someone who can replace the files can replace the check as well.
+
+The package contains a lock file with the hash of every dependency, so you get the versions that were tested. The runner image and Appium are installed from lock files too.
 
 ## Design
 

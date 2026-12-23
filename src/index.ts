@@ -1,4 +1,4 @@
-export { loadConfig } from './config.js';
+export { loadConfig, requireApproval } from './config.js';
 export { chainOf } from './core/ledger.js';
 export { type Config, configSchema, type Finding, type LedgerEntry, type Report, reportSchema } from './core/schema.js';
 export { compare, reportToPlaywright, scenarioToPlaywright } from './export.js';

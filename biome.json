@@ -10,7 +10,7 @@
       "*.ts",
       "*.mjs",
       "!fixtures/android/build",
-      "!package-lock.json",
+      "!npm-shrinkwrap.json",
       "!integrity.json"
     ]
   },

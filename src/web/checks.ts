@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { AxeBuilder } from '@axe-core/playwright';
 import pixelmatch from 'pixelmatch';
@@ -6,6 +6,7 @@ import type { Page } from 'playwright';
 import { PNG } from 'pngjs';
 import { sha256, squash } from '../core/identity.js';
 import type { Config, Finding, Severity } from '../core/schema.js';
+import { inside, writeInside } from '../files.js';
 import { facts } from './inpage.js';
 import type { Observation, Probe } from './session.js';
 
@@ -284,12 +285,12 @@ async function responsive(page: Page, config: Config, raise: Raise): Promise<voi
 }
 
 async function visual(page: Page, config: Config, screen: string, raise: Raise, notes: (n: string) => void): Promise<void> {
-  const dir = join(config.scenarios, '..', 'baselines');
-  const file = join(dir, `${config.browser}-${process.platform}-${sha256(screen).slice(0, 12)}.png`);
+  const root = join(config.scenarios, '..');
+  const name = join('baselines', `${config.browser}-${process.platform}-${sha256(screen).slice(0, 12)}.png`);
+  const file = inside(root, name, 'A visual baseline');
   const shot = await page.screenshot({ animations: 'disabled', caret: 'hide', mask: [page.locator('input,textarea')] });
   if (!existsSync(file)) {
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(file, shot);
+    writeInside(root, name, shot, 'A visual baseline');
     notes(`Visual baseline created for ${screen}`);
     return;
   }

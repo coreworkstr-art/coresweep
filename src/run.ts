@@ -1,15 +1,17 @@
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { chainOf, completenessOf, countStatuses, Ledger, verdictOf } from './core/ledger.js';
 import { checkTarget } from './core/policy.js';
-import { redactDeep } from './core/redact.js';
+import { redactDeep, secretsIn } from './core/redact.js';
 import { type Config, type Report, reportSchema, type ScenarioResult } from './core/schema.js';
+import { inside, writeInside } from './files.js';
 import { writeReports } from './report/index.js';
 import { parseScenario, type Scenario } from './scenario/schema.js';
 import { runScenario } from './scenario/web.js';
 import { VERSION } from './version.js';
 import { Explorer } from './web/explore.js';
-import { launch, Probe } from './web/session.js';
+import { lacksSandbox, launch, NO_BROWSER_SANDBOX, Probe } from './web/session.js';
 
 export interface RunOptions {
   /** Hosts a person has authorised. Loopback never needs an entry. */
@@ -45,12 +47,32 @@ export function loadScenarios(dir: string, tag?: string): { scenario: Scenario; 
   return names
     .map((n) => {
       const file = n ? join(dir, n) : dir;
+      if (n) inside(dir, n, 'A scenario');
       return { file, scenario: parseScenario(readFileSync(file, 'utf8'), file) };
     })
     .filter(({ scenario }) => !tag || scenario.tags.includes(tag));
 }
 
-export const newRunId = (): string => new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+/** Sorts by time. The suffix keeps runs apart that start in the same second. */
+export const newRunId = (): string => `${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}-${randomBytes(3).toString('hex')}`;
+
+/** A run directory is always new, so nothing in it can be a link. */
+export function newRunDir(output: string, id = newRunId()): string {
+  mkdirSync(output, { recursive: true });
+  const dir = resolve(output, id);
+  try {
+    mkdirSync(dir);
+  } catch (e) {
+    throw (e as NodeJS.ErrnoException).code === 'EEXIST' ? new TargetError(`The run directory exists already: ${dir}`) : e;
+  }
+  return dir;
+}
+
+export function finish(output: string, dir: string, report: Report): RunResult {
+  writeReports(report, dir);
+  writeInside(output, 'latest.json', JSON.stringify({ dir: basename(dir) }), 'latest.json');
+  return { report, dir };
+}
 
 export function assemble(
   base: Pick<Report, 'target' | 'platform' | 'browser' | 'isolation' | 'screens' | 'notes' | 'blockedRequests'> & {
@@ -64,16 +86,17 @@ export function assemble(
 ): Report {
   const { started, walled, ...rest } = base;
   // Redact first, hash second: the chain covers exactly what is on disk.
-  const entries = redactDeep(ledger.entries());
-  const findings = redactDeep(ledger.findings());
-  const clean = redactDeep(scenarios);
+  const known = secretsIn(process.env);
+  const entries = redactDeep(ledger.entries(), known);
+  const findings = redactDeep(ledger.findings(), known);
+  const clean = redactDeep(scenarios, known);
   const verdict = scenariosOnly
     ? clean.some((s) => s.status === 'failed')
       ? 'fail'
       : 'pass'
     : verdictOf(entries, findings, clean, failOn, walled);
   const body = {
-    ...redactDeep(rest),
+    ...redactDeep(rest, known),
     schemaVersion: 1 as const,
     tool: { name: 'coresweep' as const, version: VERSION },
     startedAt: new Date(started).toISOString(),
@@ -96,8 +119,6 @@ export async function runWeb(config: Config, opts: RunOptions = {}): Promise<Run
   const started = Date.now();
   const log = opts.log ?? (() => {});
   const explore = opts.explore ?? true;
-  const dir = resolve(config.output, opts.runId ?? newRunId());
-  mkdirSync(dir, { recursive: true });
   const start = new URL(config.url);
   const ledger = new Ledger();
   const list = (opts.scenarios ?? true) ? loadScenarios(config.scenarios, opts.tag) : [];
@@ -105,6 +126,7 @@ export async function runWeb(config: Config, opts: RunOptions = {}): Promise<Run
 
   const browser = await launch(config, opts.headed);
   try {
+    const dir = newRunDir(config.output, opts.runId);
     const probe = await Probe.open(browser, start.origin, config);
     try {
       await probe.goto(start.href);
@@ -136,7 +158,7 @@ export async function runWeb(config: Config, opts: RunOptions = {}): Promise<Run
         browser: config.browser,
         isolation: process.env.CORESWEEP_ISOLATION === 'container' ? 'container' : 'local',
         screens: result.screens,
-        notes: result.notes,
+        notes: [...(lacksSandbox(browser) ? [NO_BROWSER_SANDBOX] : []), ...result.notes],
         blockedRequests: [...unique.values()],
         started,
         walled: result.walled,
@@ -146,9 +168,7 @@ export async function runWeb(config: Config, opts: RunOptions = {}): Promise<Run
       config.failOn,
       !explore,
     );
-    writeReports(report, dir);
-    writeFileSync(resolve(config.output, 'latest.json'), JSON.stringify({ dir: basename(dir) }));
-    return { report, dir };
+    return finish(config.output, dir, report);
   } finally {
     await browser.close();
   }

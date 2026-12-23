@@ -4,7 +4,7 @@ import { sha256 } from './identity.js';
 import { canonical } from './ledger.js';
 
 /** Shipped paths covered by the manifest. */
-export const COVERED = ['dist', 'skills', 'schemas', 'package.json'];
+export const COVERED = ['dist', 'skills', 'schemas', 'tools', 'npm-shrinkwrap.json', 'package.json'];
 
 export interface Manifest {
   algorithm: 'sha256';

@@ -86,13 +86,27 @@ describe('command line', () => {
 
   it('detects modified files', async () => {
     const copy = join(ws.dir, 'copy');
-    for (const p of ['dist', 'schemas', 'skills', 'integrity.json', 'package.json'])
+    for (const p of ['dist', 'schemas', 'skills', 'tools', 'npm-shrinkwrap.json', 'integrity.json', 'package.json'])
       if (existsSync(p)) cpSync(p, join(copy, p), { recursive: true });
-    const { verifyInstall } = await import('../../src/commands.js');
+    const { requireIntact, verifyInstall } = await import('../../src/commands.js');
     expect(await verifyInstall(copy)).toMatchObject({ ok: true });
+    expect(() => requireIntact(copy)).not.toThrow();
     writeFileSync(join(copy, 'dist', 'cli.js'), `${readFileSync(join(copy, 'dist', 'cli.js'), 'utf8')}\n// extra`);
     writeFileSync(join(copy, 'dist', 'evil.js'), '');
     expect(await verifyInstall(copy)).toMatchObject({ ok: false, changed: ['dist/cli.js'], added: ['dist/evil.js'] });
+    expect(() => requireIntact(copy)).toThrow(/dist\/cli\.js, dist\/evil\.js/);
+  });
+
+  it('does not let a project switch the protection off by itself', async () => {
+    const dir = join(ws.dir, 'loose');
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'coresweep.config.json'), JSON.stringify({ url: app.url, policy: { allow: ['delete'] } }));
+    for (const cmd of ['run', 'test', 'mobile', 'sandbox'])
+      expect(await cli([cmd], dir), cmd).toMatchObject({ code: 2, out: expect.stringContaining('policy.allow: delete') });
+    const approve = await cli(['approve'], dir);
+    expect(approve).toMatchObject({ code: 2, out: expect.stringContaining('needs a person') });
+    const hash = /CORESWEEP_APPROVED_POLICY=(\w+)/.exec(approve.out)?.[1] ?? '';
+    expect((await cli(['test'], dir, { CORESWEEP_APPROVED_POLICY: hash })).out).toContain('No scenarios found');
   });
 });
 
@@ -183,6 +197,36 @@ describe('MCP server', () => {
       }),
     ).rejects.toThrow();
     expect((await call('scenario_save', { name: 'broken', yaml: 'name: x\nsteps:\n  - explode: true' })).text).toContain('step 1');
+  });
+
+  it('refuses to work for a project that loosens the policy', async () => {
+    const loose = join(ws.dir, 'mcp-loose');
+    mkdirSync(loose);
+    writeFileSync(join(loose, 'coresweep.config.json'), JSON.stringify({ url: app.url, policy: { allow: ['payment'] } }));
+    const other = new Client({ name: 'test', version: '1.0.0' });
+    await other.connect(
+      new StdioClientTransport({
+        command: process.execPath,
+        args: [CLI, 'mcp'],
+        cwd: loose,
+        env: { ...(process.env as Record<string, string>), CORESWEEP_HOME: join(ws.dir, 'home') },
+      }),
+    );
+    try {
+      for (const name of ['sweep_start', 'page_inspect']) {
+        const r = (await other.callTool({ name, arguments: {} })) as { isError?: boolean; content: { text: string }[] };
+        expect(r.isError, name).toBe(true);
+        expect(r.content[0]?.text, name).toContain('npx coresweep approve');
+      }
+    } finally {
+      await other.close();
+    }
+  });
+
+  it('fences errors that can quote the page', async () => {
+    const r = await call('page_inspect', { url: 'http://127.0.0.1:9/' });
+    expect(r.error).toBe(true);
+    expect(r.text).toMatch(/^The request failed\.\s+[\s\S]*<app-data-[0-9a-f]+>[\s\S]*ERR_/);
   });
 
   it('saves scenarios without overwriting silently', async () => {
