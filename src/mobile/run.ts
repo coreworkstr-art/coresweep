@@ -3,11 +3,12 @@ import { join, resolve } from 'node:path';
 import { PNG } from 'pngjs';
 import { sha256, squash } from '../core/identity.js';
 import { Ledger, NOT_OPERATED, NOT_REPEATED, SAMPLED } from '../core/ledger.js';
-import { decide, riskOfText } from '../core/policy.js';
-import { redact } from '../core/redact.js';
+import { type Decision, decide, risksOf, strictest } from '../core/policy.js';
+import { redact, secretsIn } from '../core/redact.js';
 import type { Config, ElementRecord, Finding, LedgerEntry, ScenarioResult, Status, Step } from '../core/schema.js';
-import { assemble, finish, loadScenarios, newRunDir, type RunOptions, type RunResult, TargetError } from '../run.js';
+import { assemble, finish, loadScenarios, newRunDir, type RunOptions, type RunResult, runAll, TargetError } from '../run.js';
 import { actionText, expand, type Scenario, type Target, targetText } from '../scenario/schema.js';
+import { LateError, RefusedError, within } from '../web/session.js';
 import { extremeValue, validValue } from '../web/values.js';
 import { Device } from './driver.js';
 import {
@@ -15,6 +16,7 @@ import {
   boxOf,
   controlsOf,
   fieldBoxes,
+  isForeign,
   type MobileControl,
   overlap,
   screenName,
@@ -22,6 +24,7 @@ import {
   signature,
   type UiNode,
   walk,
+  xpathText,
 } from './source.js';
 import { emulators, ensureAppium } from './tools.js';
 
@@ -29,6 +32,46 @@ type RawFinding = Omit<Finding, 'id' | 'occurrences'>;
 const LEAK = /\[object \w+\]|\bundefined\b|\bNaN\b|\bnull\b|\{\{[^}]{0,60}\}\}/;
 const MAX_SCROLLS = 6;
 const LOST = 'the connection to the device was lost';
+/** The most time for one step of a scenario. */
+const STEP_MS = 120_000;
+
+/**
+ * Judges a control by everything it says. Requests of a native app cannot be
+ * judged one by one. Without a connection nothing can leave the device; with
+ * one, a control has to be clear. The same goes for what lies in its middle.
+ */
+export function judgeControl(
+  c: Pick<MobileControl, 'element' | 'labels'> & { under?: MobileControl[] },
+  policy: Config['policy'],
+  connected: boolean,
+): Decision {
+  const own = judgeAlone(c, policy, connected);
+  return strictest(own, ...(c.under ?? []).map((u) => judgeAlone(u, policy, connected)));
+}
+
+function judgeAlone(c: Pick<MobileControl, 'element' | 'labels'>, policy: Config['policy'], connected: boolean): Decision {
+  const { element, labels } = c;
+  const d = strictest(
+    decide(element, policy),
+    ...labels.filter((l) => risksOf(l, policy.dangerWords).length).map((name) => decide({ ...element, name }, policy)),
+  );
+  const unclear = d.verdict === 'guarded' || (d.verdict === 'act' && d.neutral && !policy.allow.includes('unknown'));
+  if (!connected || !unclear) return d;
+  return {
+    verdict: 'block',
+    risk: d.risk ?? 'unknown',
+    reason: `${d.reason}; requests of a native app cannot be inspected while the device is connected`,
+  };
+}
+
+/** The iOS simulator shares the network of the Mac, so it always counts as connected. */
+const isConnected = (device: Device, config: Config): boolean => device.platform === 'ios' || config.mobile?.network === 'on';
+
+/** A tap lands on whatever is in front, and that must be the app. */
+async function mustBeInFront(device: Device): Promise<void> {
+  const front = await device.foreground();
+  if (front !== device.appId) throw new Error(`${front || 'another app'} is in front of the app`);
+}
 
 const hint = (e: { name: string; inputType?: string | undefined }) => ({
   type: e.inputType ?? 'text',
@@ -45,6 +88,8 @@ const hint = (e: { name: string; inputType?: string | undefined }) => ({
 export class MobileExplorer {
   readonly screens: string[] = [];
   readonly notes = new Set<string>();
+  /** Screens that were found but not tested. */
+  readonly gaps = new Set<string>();
   readonly #groups = new Map<string, number>();
   readonly #deadline: number;
 
@@ -80,11 +125,11 @@ export class MobileExplorer {
       const entry = this.#next();
       if (!entry || this.#over) break;
       const e = entry.element;
-      const r = await this.#exercise(entry).catch((x: unknown) => ({
-        status: 'unreachable' as const,
-        reason: `${NOT_OPERATED}: ${squash(String(x), 200)}`,
-        effects: [] as string[],
-      }));
+      const r = await this.#exercise(entry).catch((x: unknown) =>
+        x instanceof RefusedError
+          ? { status: 'blocked' as const, reason: x.decision.reason, risk: x.decision.risk, effects: [] as string[] }
+          : { status: 'unreachable' as const, reason: `${NOT_OPERATED}: ${squash(String(x), 200)}`, effects: [] as string[] },
+      );
       // A device that went away says nothing about the app.
       if (r.reason?.startsWith(NOT_OPERATED) && !(await this.device.alive())) {
         this.#lost = true;
@@ -115,6 +160,21 @@ export class MobileExplorer {
 
   /** Controls that steps refer to, by the locator list they share. */
   readonly #operated = new Map<string[], ElementRecord>();
+  /** What the policy judged when a control was listed. */
+  readonly #judged = new Map<string, Decision>();
+
+  #judge = (c: MobileControl): Decision => judgeControl(c, this.config.policy, isConnected(this.device, this.config));
+  #controls = (root: UiNode, screen: string): MobileControl[] => controlsOf(root, this.device.platform, screen, this.device.appId);
+
+  async #tap(id: string): Promise<void> {
+    await mustBeInFront(this.device);
+    await this.device.click(id);
+  }
+
+  async #type(id: string, text: string): Promise<void> {
+    await mustBeInFront(this.device);
+    await this.device.type(id, text);
+  }
 
   async #report(f: Omit<RawFinding, 'evidence'>, shot = true): Promise<void> {
     const evidence: string[] = [];
@@ -162,7 +222,7 @@ export class MobileExplorer {
     const isNew = !this.screens.includes(screen);
     if (isNew) {
       if (this.screens.length >= this.config.budget.maxScreens) {
-        this.notes.add(`Screen not visited: ${screen} (limit of ${this.config.budget.maxScreens} screens)`);
+        this.gaps.add(`Screen not tested: ${screen} (limit of ${this.config.budget.maxScreens} screens)`);
         return;
       }
       this.screens.push(screen);
@@ -173,12 +233,12 @@ export class MobileExplorer {
     // The edge of the scrolled area can cut a control off, so its largest view counts.
     const views = new Map<string, { c: MobileControl; steps: Step[] }>();
     for (let i = 0; ; i += 1) {
-      const controls = controlsOf(root, this.device.platform, screen);
-      for (const c of controls) {
+      for (const c of this.#controls(root, screen)) {
         const seen = views.get(c.element.id);
         if (seen && c.box && c.box.width * c.box.height > (seen.c.box?.width ?? 0) * (seen.c.box?.height ?? 0)) seen.c = c;
         if (!this.ledger.add(c.element, steps)) continue;
         views.set(c.element.id, { c, steps });
+        this.#judged.set(c.element.id, this.#judge(c));
         if (c.element.disabled) this.ledger.close(c.element.id, 'exercised', 'disabled in this state; presence and label checked');
         await this.#label(c, steps);
       }
@@ -273,15 +333,20 @@ export class MobileExplorer {
   /**
    * Finds a control again in what is on the screen now. A recorded position is
    * never reused: after a shorter scroll it belongs to another control. The
-   * policy judges the control that was found, right before it is touched.
+   * policy judges the control that was found, right before it is touched, and
+   * a {@link RefusedError} says that it may not be.
    */
   async #locate(e: ElementRecord, scrolled: boolean): Promise<string | undefined> {
     const { device } = this;
     // The same swipe does not always scroll equally far.
     for (const direction of scrolled ? (['up', 'up', 'down', 'down', 'down', undefined] as const) : [undefined]) {
       const root = await device.source();
-      const now = controlsOf(root, device.platform, e.screen).find((c) => c.element.id === e.id);
-      if (now) return decide(now.element, this.config.policy).verdict === 'block' ? undefined : device.resolve(now.element.locators);
+      const now = this.#controls(root, e.screen).find((c) => c.element.id === e.id);
+      if (now) {
+        const d = this.#judge(now);
+        if (d.verdict === 'block') throw new RefusedError(d);
+        return device.resolve(now.element.locators);
+      }
       const area = scrollArea(root, device.size.height);
       if (!direction || !area) return undefined;
       await device.swipe(direction, area);
@@ -304,8 +369,8 @@ export class MobileExplorer {
         const id = e && (await this.#locate(e, scrolled));
         scrolled = false;
         if (!id) return s;
-        if (s.action === 'fill') await this.device.type(id, s.value ?? '');
-        else await this.device.click(id);
+        if (s.action === 'fill') await this.#type(id, s.value ?? '');
+        else await this.#tap(id);
         await this.device.settle();
       }
     }
@@ -317,19 +382,9 @@ export class MobileExplorer {
   ): Promise<{ status: Exclude<Status, 'pending'>; reason?: string; risk?: NonNullable<LedgerEntry['risk']>; effects: string[] }> {
     const e = entry.element;
     const { device } = this;
-    const d = decide(e, this.config.policy);
+    const d = this.#judged.get(e.id) ?? decide(e, this.config.policy);
     const effects: string[] = [];
     if (d.verdict === 'block') return { status: 'blocked', reason: d.reason, effects, ...(d.risk ? { risk: d.risk } : {}) };
-    // Requests of a native app cannot be judged one by one. With the network
-    // off nothing can leave the device; with it on, unclear means no.
-    if (d.verdict === 'guarded' && this.config.mobile?.network === 'on') {
-      return {
-        status: 'blocked',
-        reason: `${d.reason}; requests of a native app cannot be inspected while the network is on`,
-        risk: d.risk ?? 'unknown',
-        effects,
-      };
-    }
     const broken = await this.#replay(entry.path);
     const scrolled = entry.path.at(-1)?.action === 'swipe';
     const id = broken ? undefined : await this.#locate(e, scrolled);
@@ -352,7 +407,7 @@ export class MobileExplorer {
 
     if (isField) {
       const value = step.value ?? '';
-      await device.type(id, value);
+      await this.#type(id, value);
       await device.hideKeyboard();
       await device.settle(1500);
       const kept = await device.text(id).catch(() => '');
@@ -400,7 +455,7 @@ export class MobileExplorer {
         const target = await this.#locate(e, false);
         if (target) {
           await device.clear(target).catch(() => {});
-          await device.type(target, extremeValue(hint(e)).slice(0, 300)).catch(() => {});
+          await this.#type(target, extremeValue(hint(e)).slice(0, 300)).catch(() => {});
           await device.settle(1500);
         }
       }
@@ -413,20 +468,23 @@ export class MobileExplorer {
       const now = await this.#read();
       return scrolled && overlap(before.root, now.root) >= 0.7 ? { root: now.root, screen: e.screen } : now;
     };
-    const was = controlsOf(before.root, device.platform, e.screen).find((c) => c.element.id === e.id);
+    const was = this.#controls(before.root, e.screen).find((c) => c.element.id === e.id);
     const wasChecked = was?.checked;
-    await device.click(id);
+    // The screen had time to change since the control was judged.
+    const ready = await this.#locate(e, false);
+    if (!ready) return { status: 'unreachable', reason: `${NOT_OPERATED}: it disappeared`, effects };
+    await this.#tap(ready);
     let after = await look();
     // An app that has just started, or a slow device, can react late or miss
     // the first tap. Only a control that ignores both is called dead.
     const same = () => signature(before.root) === signature(after.root);
-    const toggled = () => controlsOf(after.root, device.platform, e.screen).find((c) => c.element.id === e.id)?.checked !== wasChecked;
+    const toggled = () => this.#controls(after.root, e.screen).find((c) => c.element.id === e.id)?.checked !== wasChecked;
     const quiet = async () =>
       same() && !toggled() && !was?.selected && (await device.foreground().catch(() => device.appId)) === device.appId;
     for (let i = 0; i < 6 && (await quiet()); i += 1) {
       if (i === 3) {
-        const again = await this.#locate(e, false);
-        if (again) await device.click(again).catch(() => {});
+        const again = await this.#locate(e, false).catch(() => undefined);
+        if (again) await this.#tap(again).catch(() => {});
       } else await new Promise((r) => setTimeout(r, this.patience));
       after = await look();
       if (!(await quiet())) effects.push(i < 3 ? 'reacted late' : 'reacted to a second tap');
@@ -445,7 +503,7 @@ export class MobileExplorer {
       return { status: 'exercised', effects };
     }
     if (signature(before.root) === signature(after.root)) {
-      const nowChecked = controlsOf(after.root, device.platform, e.screen).find((c) => c.element.id === e.id)?.checked;
+      const nowChecked = this.#controls(after.root, e.screen).find((c) => c.element.id === e.id)?.checked;
       if (was?.selected) return { status: 'exercised', effects: ['selected already'] };
       let dead = nowChecked === wasChecked && !(e.role === 'radio' && wasChecked);
       if (dead && scrollArea(after.root, device.size.height)) {
@@ -492,15 +550,29 @@ export async function runMobileScenario(
   config: Config,
   dir: string,
   ledger?: Ledger,
+  signal?: AbortSignal,
 ): Promise<ScenarioResult> {
   const started = Date.now();
   const secrets = new Set<string>();
-  const touched = new Set<string>();
-  let asserted = false;
-  const matches = async (t: Target): Promise<{ node: UiNode; control?: MobileControl | undefined }[]> => {
+  /** Controls that a step has operated, and those of them that a later expectation followed. */
+  const acted = new Set<string>();
+  const confirmed = new Set<string>();
+  let connected = isConnected(device, config);
+  /** A control that was only used because nothing could leave the device. */
+  let waiting: string | undefined;
+  /** `around`: the control that contains a text, which is what a tap on the text operates. */
+  type Match = { node: UiNode; control?: MobileControl | undefined; around?: MobileControl | undefined };
+  const matches = async (t: Target): Promise<Match[]> => {
     const root = await device.source();
     const screen = screenName(root, device.platform, await device.activity().catch(() => 'app'));
-    const controls = controlsOf(root, device.platform, screen);
+    const controls = controlsOf(root, device.platform, screen, device.appId);
+    const around = (n: UiNode): MobileControl | undefined => {
+      for (let p: UiNode | undefined = n; p; p = p.parent) {
+        const c = controls.find((x) => x.node === p);
+        if (c) return c;
+      }
+      return undefined;
+    };
     const label = (n: UiNode) =>
       [n.attrs.text, n.attrs['content-desc'], n.attrs.label, n.attrs.name, n.attrs.hint]
         .filter((x): x is string => Boolean(x))
@@ -518,7 +590,7 @@ export async function runMobileScenario(
             ? c.element.name === want
             : true),
     );
-    if (byControl.length || role) return byControl.map((control) => ({ control, node: root }));
+    if (byControl.length || role) return byControl.map((control) => ({ control, node: control.node }));
     return walk(root)
       .filter((n) =>
         id
@@ -526,8 +598,10 @@ export async function runMobileScenario(
           : label(n).some((l) => l === want || (typeof t === 'string' && l.includes(t))),
       )
       .filter((n, _, all) => !all.some((o) => o !== n && o.parent === n))
-      .map((node) => ({ node }));
+      .map((node) => ({ node, around: around(node) }));
   };
+  /** Nothing is hidden while another app, or none, is on the screen. */
+  const inFront = async () => (await device.foreground()) === device.appId;
   const find = async (t: Target, ms = 6000) => {
     const end = Date.now() + ms;
     let found: Awaited<ReturnType<typeof matches>> = [];
@@ -542,91 +616,122 @@ export async function runMobileScenario(
       found.length ? `${targetText(t)} matches ${found.length} elements. Add role, testId or nth.` : `${targetText(t)} was not found`,
     );
   };
-  const operate = async (t: Target, acts: boolean): Promise<string> => {
-    const { control, node } = await find(t);
-    if (control) {
-      touched.add(control.element.id);
-      const d = acts ? decide(control.element, config.policy) : undefined;
-      if (d?.verdict === 'block')
-        throw new Error(
-          `Safety policy stopped this step: ${d.reason}. To permit it, a person can add ${JSON.stringify(d.risk)} to policy.allow in the configuration.`,
-        );
-      const id = await device.resolve(control.element.locators);
-      if (id) return id;
-    }
-    const text = node.attrs.text ?? node.attrs.label ?? '';
-    const risk = acts ? riskOfText(text, config.policy.dangerWords) : undefined;
-    if (risk && !config.policy.allow.includes(risk)) throw new Error(`Safety policy stopped this step: label suggests ${risk}`);
-    const id =
-      boxOf(node) && text
-        ? await device.resolve([`xpath=//*[@text=${JSON.stringify(text)} or @label=${JSON.stringify(text)}]`])
-        : undefined;
+  /** Finds what a step names, judges what a tap on it would operate, and uses that. */
+  const operate = async (t: Target, use: (id: string) => Promise<unknown>): Promise<void> => {
+    const { control = undefined, around, node } = await find(t);
+    if (isForeign(node, device.appId)) throw new Error(`${targetText(t)} belongs to ${node.attrs.package}, not to the app`);
+    const target = control ?? around;
+    const text = node.attrs.text || node.attrs.label || '';
+    const alone = { element: { role: 'button', name: text, context: '', locators: [] } as unknown as ElementRecord, labels: [] };
+    const judged = target ? { ...target, labels: [...target.labels, text] } : alone;
+    const d = judgeControl(judged, config.policy, connected);
+    if (d.verdict === 'block')
+      throw new Error(
+        `Safety policy stopped this step: ${d.reason}. To permit it, a person can add ${JSON.stringify(d.risk)} to policy.allow in the configuration.`,
+      );
+    const id = target ? await device.resolve(target.element.locators) : await textId(node);
     if (!id) throw new Error(`${targetText(t)} cannot be operated`);
-    return id;
+    await mustBeInFront(device);
+    if (!connected && judgeControl(judged, config.policy, true).verdict === 'block') waiting = targetText(t);
+    await use(id);
+    if (target) acted.add(target.element.id);
+  };
+  /** The text that a target shows. */
+  const read = async (t: Target): Promise<string> => {
+    const { control, node } = await find(t);
+    const id = (control && (await device.resolve(control.element.locators))) || (await textId(node));
+    if (!id) throw new Error(`${targetText(t)} cannot be read`);
+    return device.text(id);
+  };
+  const textId = async (node: UiNode): Promise<string | undefined> => {
+    const text = node.attrs.text || node.attrs.label || '';
+    if (!boxOf(node) || !text) return undefined;
+    return await device.resolve([`xpath=//*[@text=${xpathText(text)} or @label=${xpathText(text)}]`]);
   };
   let error: string | undefined;
-  await device.restart();
+  // A scenario before this one may have changed the connection.
+  await device.restart(connected);
   await device.crashes();
+  const perform = async (a: Scenario['steps'][number]): Promise<void> => {
+    if ('expect' in a) {
+      const x = a.expect;
+      const poll = async (what: string, test: () => Promise<boolean>) => {
+        const end = Date.now() + 6000;
+        do {
+          if (await test()) return;
+          await new Promise((r) => setTimeout(r, 250));
+        } while (Date.now() < end);
+        throw new Error(`Expected ${what}`);
+      };
+      const control = async (t: Target) => (await find(t)).control;
+      if ('visible' in x) await find(x.visible);
+      else if ('hidden' in x)
+        await poll(`${targetText(x.hidden)} to be hidden`, async () => (await matches(x.hidden)).length === 0 && inFront());
+      else if ('enabled' in x)
+        await poll(`${targetText(x.enabled)} to be enabled`, async () => (await control(x.enabled))?.element.disabled === false);
+      else if ('disabled' in x)
+        await poll(`${targetText(x.disabled)} to be disabled`, async () => (await control(x.disabled))?.element.disabled === true);
+      else if ('checked' in x)
+        await poll(`${targetText(x.checked)} to be checked`, async () => (await control(x.checked))?.checked === true);
+      else if ('unchecked' in x)
+        await poll(`${targetText(x.unchecked)} to be unchecked`, async () => (await control(x.unchecked))?.checked === false);
+      else if ('count' in x)
+        await poll(
+          `${x.count.is} × ${targetText(x.count.target)}`,
+          async () => (await matches(x.count.target)).length === x.count.is && inFront(),
+        );
+      else if ('value' in x) {
+        const want = expand(x.value.is, process.env, secrets);
+        await poll(`${targetText(x.value.target)} to have the value "${want}"`, async () => (await read(x.value.target)) === want);
+      } else if ('text' in x)
+        await poll(`${targetText(x.text.target)} to contain "${x.text.contains}"`, async () =>
+          (await read(x.text.target)).includes(x.text.contains),
+        );
+      else if ('noErrors' in x) {
+        const c = await device.crashes();
+        if (c.length) throw new Error(`Expected no crash, got: ${squash(c[0] ?? '', 300)}`);
+      } else throw new Error(`expect ${Object.keys(x)[0]} only exists on the web`);
+      for (const id of acted) confirmed.add(id);
+      acted.clear();
+      return;
+    }
+    if ('tap' in a) await operate(a.tap, device.click);
+    else if ('click' in a) await operate(a.click, device.click);
+    else if ('fill' in a) {
+      const value = expand(a.fill.value, process.env, secrets);
+      await operate(a.fill.target, async (id) => {
+        await device.clear(id).catch(() => {});
+        await device.type(id, value);
+      });
+      await device.hideKeyboard();
+    } else if ('check' in a || 'uncheck' in a) {
+      const t = 'check' in a ? a.check : a.uncheck;
+      if ((await find(t)).control?.checked !== 'check' in a) await operate(t, device.click);
+    } else if ('back' in a) await device.back();
+    else if ('swipe' in a) await device.swipe(a.swipe);
+    else if ('rotate' in a) await device.rotate(a.rotate === 'landscape' ? 'LANDSCAPE' : 'PORTRAIT');
+    else if ('offline' in a) {
+      if (!a.offline && config.mobile?.network !== 'on')
+        throw new Error('The device stays offline because mobile.network is "off". A person can set it to "on" and approve it.');
+      if (!a.offline && waiting)
+        throw new Error(
+          `The device stays offline, because the app could now send what ${waiting} asked for, and that is unclear. To permit it, a person can add "unknown" to policy.allow in the configuration.`,
+        );
+      if (!(await device.online(!a.offline))) throw new Error('The connection of an iOS simulator cannot be changed');
+      connected = !a.offline;
+    } else throw new Error(`"${Object.keys(a)[0]}" only exists on the web`);
+    await device.settle();
+  };
   for (const [i, a] of s.steps.entries()) {
     try {
-      if ('expect' in a) {
-        asserted = true;
-        const x = a.expect;
-        const poll = async (what: string, test: () => Promise<boolean>) => {
-          const end = Date.now() + 6000;
-          do {
-            if (await test()) return;
-            await new Promise((r) => setTimeout(r, 250));
-          } while (Date.now() < end);
-          throw new Error(`Expected ${what}`);
-        };
-        const control = async (t: Target) => (await find(t)).control;
-        if ('visible' in x) await find(x.visible);
-        else if ('hidden' in x) await poll(`${targetText(x.hidden)} to be hidden`, async () => (await matches(x.hidden)).length === 0);
-        else if ('enabled' in x)
-          await poll(`${targetText(x.enabled)} to be enabled`, async () => (await control(x.enabled))?.element.disabled === false);
-        else if ('disabled' in x)
-          await poll(`${targetText(x.disabled)} to be disabled`, async () => (await control(x.disabled))?.element.disabled === true);
-        else if ('checked' in x)
-          await poll(`${targetText(x.checked)} to be checked`, async () => (await control(x.checked))?.checked === true);
-        else if ('unchecked' in x)
-          await poll(`${targetText(x.unchecked)} to be unchecked`, async () => (await control(x.unchecked))?.checked === false);
-        else if ('count' in x)
-          await poll(`${x.count.is} × ${targetText(x.count.target)}`, async () => (await matches(x.count.target)).length === x.count.is);
-        else if ('value' in x) {
-          const want = expand(x.value.is, process.env, secrets);
-          await poll(
-            `${targetText(x.value.target)} to have the value "${want}"`,
-            async () => (await device.text(await operate(x.value.target, false))) === want,
-          );
-        } else if ('text' in x)
-          await poll(`${targetText(x.text.target)} to contain "${x.text.contains}"`, async () =>
-            (await device.text(await operate(x.text.target, false))).includes(x.text.contains),
-          );
-        else if ('noErrors' in x) {
-          const c = await device.crashes();
-          if (c.length) throw new Error(`Expected no crash, got: ${squash(c[0] ?? '', 300)}`);
-        } else throw new Error(`expect ${Object.keys(x)[0]} only exists on the web`);
-        continue;
-      }
-      if ('tap' in a) await device.click(await operate(a.tap, true));
-      else if ('click' in a) await device.click(await operate(a.click, true));
-      else if ('fill' in a) {
-        const id = await operate(a.fill.target, false);
-        await device.clear(id).catch(() => {});
-        await device.type(id, expand(a.fill.value, process.env, secrets));
-        await device.hideKeyboard();
-      } else if ('check' in a || 'uncheck' in a) {
-        const t = 'check' in a ? a.check : a.uncheck;
-        if ((await find(t)).control?.checked !== 'check' in a) await device.click(await operate(t, true));
-      } else if ('back' in a) await device.back();
-      else if ('swipe' in a) await device.swipe(a.swipe);
-      else if ('rotate' in a) await device.rotate(a.rotate === 'landscape' ? 'LANDSCAPE' : 'PORTRAIT');
-      else if ('offline' in a) await device.online(!a.offline);
-      else throw new Error(`"${Object.keys(a)[0]}" only exists on the web`);
-      await device.settle();
+      if (signal?.aborted) throw new LateError('The run was cancelled', true);
+      await within(STEP_MS, 'The device', perform(a), signal);
     } catch (e) {
-      error = redact(`Step ${i + 1}, ${actionText(a)}: ${e instanceof Error ? (e.message.split('\n')[0] ?? '') : String(e)}`, [...secrets]);
+      if (e instanceof LateError && e.cancelled) throw e;
+      error = redact(`Step ${i + 1}, ${actionText(a)}: ${e instanceof Error ? (e.message.split('\n')[0] ?? '') : String(e)}`, [
+        ...secrets,
+        ...secretsIn(process.env),
+      ]);
       break;
     }
   }
@@ -639,8 +744,8 @@ export async function runMobileScenario(
       writeFileSync(join(dir, 'evidence', name), png);
       evidence.push(`evidence/${name}`);
     }
-  } else if (!error && asserted && ledger) {
-    for (const id of touched)
+  } else if (!error && ledger) {
+    for (const id of confirmed)
       if (['exercised', 'skipped', 'unreachable'].includes(ledger.get(id)?.status ?? ''))
         ledger.close(id, 'verified', `asserted by scenario "${s.name}"`);
   }
@@ -709,36 +814,46 @@ export async function runMobile(config: Config, opts: RunOptions = {}): Promise<
     m.device = only;
   }
   const dir = newRunDir(config.output, opts.runId);
-  const stopServer = await ensureAppium(m, log);
+  const appium = await ensureAppium(m, log);
   let device: Device | undefined;
   const ledger = new Ledger();
-  const scenarios: ScenarioResult[] = [];
+  let results: ScenarioResult[] = [];
+  const gaps: string[] = [];
   const notes: string[] = [];
   let screens: string[] = [];
   try {
-    device = await Device.open({ ...m, app });
+    const phone = await Device.open({ ...m, app }, appium.server);
+    device = phone;
     if (m.network === 'off') {
       const cut = await device.online(false).catch(() => false);
       if (cut) notes.push('The device was offline during this run. Set mobile.network to "on" once the app talks to a test backend.');
       else if (m.platform === 'ios') notes.push('The iOS simulator shares the network of the Mac, so it could not be taken offline.');
       else throw new TargetError('The device could not be taken offline. Set mobile.network to "on" to accept that.');
-    }
+    } else await device.online(true); // An earlier run can have left it offline.
     if (explore) {
       const x = new MobileExplorer(device, config, ledger, dir, log, opts.signal);
       await x.run();
       screens = x.screens;
       notes.push(...x.notes);
+      gaps.push(...x.gaps);
     }
-    for (const { scenario, file } of list) {
-      if (opts.signal?.aborted) break;
-      const r = await runMobileScenario(scenario, file, device, config, dir, ledger);
+    const done = await runAll(list, opts.signal, async (scenario, file) => {
+      const r = await runMobileScenario(scenario, file, phone, config, dir, ledger, opts.signal);
       log(`${r.error ? 'FAIL' : 'ok  '} ${r.name}${r.error ? `\n     ${r.error}` : ''}`);
-      scenarios.push(r);
-    }
+      return r;
+    });
+    results = done.results;
+    gaps.push(...done.gaps);
   } finally {
-    if (device && m.network === 'off') await device.online(true).catch(() => {});
+    // A scenario can end offline, whatever the setting is. The app must not send now what it could not send before.
+    const wiped = await device?.wipe().then(
+      () => true,
+      () => false,
+    );
+    if (wiped) await device?.online(true).catch(() => {});
+    else if (device) log('The device stays offline, because the data of the app could not be cleared.');
     await device?.close();
-    await stopServer();
+    await appium.stop();
   }
   const report = assemble(
     {
@@ -749,9 +864,10 @@ export async function runMobile(config: Config, opts: RunOptions = {}): Promise<
       notes,
       blockedRequests: [],
       started,
+      gaps,
     },
     ledger,
-    scenarios,
+    results,
     config.failOn,
     !explore,
   );

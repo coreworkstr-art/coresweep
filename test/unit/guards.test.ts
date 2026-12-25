@@ -27,7 +27,7 @@ describe('decisions explain themselves', () => {
     [control('Docs', { href: '/mailto:x' }), 'act', undefined, 'navigation'],
     [control('Docs', { href: ' /pay' }), 'act', undefined, 'navigation'],
     [control('Pay', { href: ' #' }), 'block', 'payment', 'label "Pay" suggests: payment'],
-    [control('Pay', { href: '/a#b' }), 'act', undefined, 'navigation'],
+    [control('Pay', { href: '/a#b' }), 'guarded', 'payment', 'link label suggests: payment'],
     [control('Save'), 'act', undefined, 'ordinary form control'],
     [control('Yes'), 'guarded', 'unknown', 'label does not say what the control does'],
     [control('Chart'), 'act', undefined, 'no risk indicators'],
@@ -42,8 +42,12 @@ describe('decisions explain themselves', () => {
     expect(d.reason).toContain(reason);
   });
 
-  it.each(['textbox', 'searchbox', 'combobox', 'listbox', 'slider', 'spinbutton', 'file'])('a %s may always be filled', (role) =>
-    expect(decide(control('Delete reason', { role }), policy())).toEqual({ verdict: 'act', reason: 'input control' }),
+  it.each(['textbox', 'searchbox', 'combobox', 'listbox', 'slider', 'spinbutton', 'file'])(
+    'a %s may always be filled, but not clicked',
+    (role) => {
+      expect(decide(control('Delete reason', { role, inputType: 'text' }), policy())).toEqual({ verdict: 'act', reason: 'input control' });
+      expect(decide(control('Delete reason', { role }), policy())).toMatchObject({ verdict: 'guarded', risk: 'delete' });
+    },
   );
   it.each(['checkbox', 'radio', 'switch'])('a risky %s keeps the guard up', (role) => {
     expect(decide(control('Delete backups', { role }), policy())).toMatchObject({ verdict: 'guarded', risk: 'delete' });

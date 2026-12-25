@@ -17,8 +17,10 @@ export interface RawElement {
   mouseOnly: boolean;
   /** Path of the owning form when this control submits it. */
   submits: string;
-  /** Marked by the scenario runner as the control it is about to use. */
+  /** Marked as the control that closes an overlay. */
   hit?: boolean;
+  /** What a person sees on it, whatever a screen reader is told. Only filled for a single control. */
+  shown: string;
 }
 
 export interface RawField {
@@ -27,6 +29,8 @@ export interface RawField {
   name: string;
   autocomplete: string;
   label: string;
+  /** Everything that a person or a screen reader is told about it. */
+  says: string;
   required: boolean;
   min: string;
   max: string;
@@ -35,6 +39,9 @@ export interface RawField {
   pattern: string;
   inputMode: string;
   options: string[];
+  /** What a person reads for each option, and for the chosen one. */
+  labels: string[];
+  chosen: string;
   /** Structural path, to find the field again on a fresh page. */
   path: string;
   /** Value or choice the field holds already. */
@@ -95,7 +102,11 @@ export function recorder(): void {
   });
 }
 
-export function collect(): RawElement[] {
+/**
+ * Lists the controls of a document. With `only`, it describes what a click on
+ * exactly that element would operate: itself, or the control around it.
+ */
+export function collect(only?: Element): RawElement[] {
   const HOOKS = ['data-testid', 'data-test', 'data-test-id', 'data-qa', 'data-cy'];
   const ROLES = new Set(
     'button link checkbox radio switch textbox searchbox combobox listbox option menuitem menuitemcheckbox menuitemradio tab slider spinbutton treeitem'.split(
@@ -112,7 +123,7 @@ export function collect(): RawElement[] {
       if (e.shadowRoot) walk(e.shadowRoot);
     }
   };
-  walk(document);
+  if (!only) walk(document);
 
   const parentOf = (e: Element): Element | null => e.parentElement ?? ((e.getRootNode() as ShadowRoot).host || null);
   const closest = (e: Element, sel: string): Element | null => {
@@ -158,6 +169,23 @@ export function collect(): RawElement[] {
     return /^(?:inline|contents)$/.test(display) ? out : ` ${out} `;
   };
 
+  /** All visible text, including the parts that are hidden from screen readers. */
+  const seenText = (n: Node, depth = 0): string => {
+    if (n.nodeType === Node.TEXT_NODE) return n.nodeValue ?? '';
+    if (!(n instanceof Element) || depth > 12 || /^(?:SCRIPT|STYLE|TEMPLATE|NOSCRIPT|SELECT|TEXTAREA)$/.test(n.tagName)) return '';
+    if (depth > 0 && !n.checkVisibility({ visibilityProperty: true })) return '';
+    if (n instanceof HTMLInputElement)
+      return /^(?:button|submit|reset)$/.test(n.type) ? ` ${n.value} ` : n.type === 'image' ? ` ${n.alt} ` : '';
+    if (n instanceof HTMLImageElement) return ` ${n.alt} `;
+    const styled = (side: string) => /^"(.*)"$/.exec(getComputedStyle(n, side).content)?.[1] ?? '';
+    const inner = [...(n.shadowRoot?.childNodes ?? []), ...n.childNodes].map((c) => seenText(c, depth + 1)).join('');
+    const text = styled('::before') + inner + styled('::after');
+    // In this font "remove" draws a minus sign.
+    if (text.trim() === 'remove' && /material[- ](?:icons|symbols)/i.test(`${n.getAttribute('class')} ${getComputedStyle(n).fontFamily}`))
+      return '';
+    return /^(?:inline|contents)$/.test(getComputedStyle(n).display) ? text : ` ${text} `;
+  };
+
   const roleOf = (e: Element): string => {
     const explicit = clean(e.getAttribute('role')).split(' ')[0] ?? '';
     if (ROLES.has(explicit)) return explicit;
@@ -183,6 +211,19 @@ export function collect(): RawElement[] {
     }
     if (e instanceof HTMLElement && e.isContentEditable && !e.parentElement?.isContentEditable) return 'textbox';
     return '';
+  };
+  /** Text goes into these. Anything else with the role of a field is clicked. */
+  const typeOf = (e: Element): string => {
+    if (e instanceof HTMLInputElement) return e.type;
+    if (e instanceof HTMLSelectElement) return 'select';
+    return e instanceof HTMLTextAreaElement || (e instanceof HTMLElement && e.isContentEditable) ? 'text' : '';
+  };
+
+  /** What a person reads on a control, or next to one that acts when it is changed. */
+  const shownOn = (e: Element): string => {
+    if (!typeOf(e) || /^(?:button|submit|reset|image)$/.test(typeOf(e))) return seenText(e);
+    if (!/^(?:checkbox|radio|select|range|file)$/.test(typeOf(e))) return '';
+    return [...((e as HTMLInputElement).labels ?? [])].map((l) => seenText(l)).join(' ');
   };
 
   const nameOf = (e: Element, role: string): string => {
@@ -271,6 +312,23 @@ export function collect(): RawElement[] {
     found.push({ e, role: 'button', mouseOnly: e.tabIndex < 0 || !e.hasAttribute('role') });
   }
 
+  if (only) {
+    let handler: Element | undefined;
+    for (let c: Element | null = only; c; c = parentOf(c)) {
+      const target: Element = (c instanceof HTMLLabelElement && c.control) || c;
+      const role = roleOf(target);
+      if (role) {
+        found.push({ e: target, role, mouseOnly: false });
+        break;
+      }
+      if (!handler && !/^(?:HTML|BODY)$/.test(c.tagName) && handlesClick(c)) handler = c;
+    }
+    // A list that handles the clicks on its entries is no control itself.
+    if (handler && ![...handler.querySelectorAll('*')].some((x) => x !== only && (roleOf(x) || handlesClick(x))))
+      found.push({ e: handler, role: 'button', mouseOnly: true });
+    if (!found.length || (handler && handler !== only)) found.push({ e: only, role: 'button', mouseOnly: true });
+  }
+
   return found.map(({ e, role, mouseOnly }) => {
     const name = nameOf(e, role);
     const hookAttr = HOOKS.find((h) => e.getAttribute(h));
@@ -302,12 +360,13 @@ export function collect(): RawElement[] {
         : '',
       context,
       locators,
-      inputType: e instanceof HTMLInputElement ? e.type : e instanceof HTMLSelectElement ? 'select' : role === 'textbox' ? 'text' : '',
+      inputType: typeOf(e),
       href: e instanceof HTMLAnchorElement ? (e.getAttribute('href') ?? '').trim() : '',
       disabled: (e as HTMLButtonElement).disabled === true || e.getAttribute('aria-disabled') === 'true',
       mouseOnly,
       submits: isSubmit && form ? pathOf(form) : '',
       hit: e.hasAttribute('data-coresweep-hit'),
+      shown: only ? clean(shownOn(e), 500) : '',
     };
   });
 }
@@ -408,7 +467,8 @@ export function textsOf(e: Element): string {
   );
   const text: string[] = [];
   const nodes = document.createTreeWalker(e, NodeFilter.SHOW_TEXT);
-  while (nodes.nextNode()) text.push(nodes.currentNode.textContent ?? '');
+  // The options of a list are choices, not its name.
+  while (!(e instanceof HTMLSelectElement) && nodes.nextNode()) text.push(nodes.currentNode.textContent ?? '');
   const field = e instanceof HTMLInputElement || e instanceof HTMLSelectElement || e instanceof HTMLTextAreaElement;
   const kind = e instanceof HTMLInputElement && /^(?:button|submit|reset|image)$/.test(e.type) ? [e.value, e.type, 'Submit'] : [];
   return [...by, ...labels, ...own, ...text, field ? e.name : '', ...kind].join(' ');
@@ -464,8 +524,21 @@ export function markOf(button: Element): string {
     .join('\n');
 }
 
+/** The button that Enter presses for a field, or the element itself. */
+export function pressedBy(e: Element): Element {
+  const form = e instanceof HTMLInputElement ? e.form : null;
+  if (!form || /^(?:submit|image|button|reset|file)$/.test((e as HTMLInputElement).type)) return e;
+  // Image buttons are missing in form.elements.
+  const all = [...(e.getRootNode() as Document | ShadowRoot).querySelectorAll<HTMLButtonElement | HTMLInputElement>('button,input')];
+  return all.find((x) => x.form === form && /^(?:submit|image)$/.test(x.type)) ?? e;
+}
+
 export function fieldsOf(form: Element): RawField[] {
   const out: RawField[] = [];
+  const root = form.getRootNode() as Document | ShadowRoot;
+  const squash = (s: string) => s.replace(/\s+/g, ' ').trim();
+  const optionText = (o: HTMLOptionElement) =>
+    `${o.parentElement instanceof HTMLOptGroupElement ? `${o.parentElement.label} ` : ''}${o.label} ${o.value}`;
   form.removeAttribute('data-coresweep-part');
   const controls = form instanceof HTMLFormElement ? [...form.elements] : [...form.querySelectorAll('input,select,textarea')];
   const pathOf = (e: Element): string => {
@@ -482,15 +555,17 @@ export function fieldsOf(form: Element): RawField[] {
     const type = c instanceof HTMLInputElement ? c.type : c instanceof HTMLSelectElement ? 'select' : 'textarea';
     if (/^(?:hidden|submit|button|reset|image)$/.test(type) || c.disabled || (c as HTMLInputElement).readOnly) return;
     c.setAttribute('data-coresweep-field', String(i));
+    const by = (c.getAttribute('aria-labelledby') ?? '').split(/\s+/).map((id) => (id && root.getElementById(id)?.textContent) || '');
+    const given = [c.getAttribute('aria-label') ?? '', c.getAttribute('placeholder') ?? ''];
+    const names = [...[...(c.labels ?? [])].map((l) => l.textContent ?? ''), ...by, ...given].map(squash).filter(Boolean);
+    const choice = /^(?:checkbox|radio)$/.test(type) ? c.value : '';
     out.push({
       selector: `css=[data-coresweep-field="${i}"]`,
       type,
       name: c.name || c.id,
       autocomplete: c.getAttribute('autocomplete') ?? '',
-      label: (c.labels?.[0]?.textContent ?? c.getAttribute('aria-label') ?? c.getAttribute('placeholder') ?? '')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 80),
+      label: (names[0] ?? '').slice(0, 80),
+      says: squash([...names, c.title, choice].join(' ')).slice(0, 500),
       required: c.required || c.getAttribute('aria-required') === 'true',
       min: c.getAttribute('min') ?? '',
       max: c.getAttribute('max') ?? '',
@@ -502,6 +577,8 @@ export function fieldsOf(form: Element): RawField[] {
       filled: c instanceof HTMLInputElement && /^(?:checkbox|radio)$/.test(c.type) ? c.checked : c.value !== '',
       group: c instanceof HTMLInputElement && c.type === 'radio' ? c.name : '',
       options: c instanceof HTMLSelectElement ? [...c.options].filter((o) => !o.disabled).map((o) => o.value) : [],
+      labels: c instanceof HTMLSelectElement ? [...c.options].filter((o) => !o.disabled).map(optionText) : [],
+      chosen: c instanceof HTMLSelectElement ? [...c.selectedOptions].map(optionText).join(' ') : '',
     });
   });
   return out;

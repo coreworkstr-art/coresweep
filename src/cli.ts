@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-import { join, resolve } from 'node:path';
+import './harden.js';
+import { appendFileSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { parseArgs } from 'node:util';
 import {
@@ -11,10 +13,12 @@ import {
   initProject,
   latestDir,
   readReport,
+  readRun,
   requireIntact,
   verifyInstall,
 } from './commands.js';
 import {
+  approvedTarget,
   approvePolicy,
   authorizedHosts,
   authorizeHost,
@@ -25,7 +29,7 @@ import {
   policyHash,
   requireApproval,
 } from './config.js';
-import { redact, secretsIn } from './core/redact.js';
+import { line, plain, redact, secretsIn } from './core/redact.js';
 import { type Report, STATUSES } from './core/schema.js';
 import { compare } from './export.js';
 import { VERSION } from './version.js';
@@ -52,7 +56,7 @@ Setup
   authorize <host>       confirm that you may test a remote host
 
 Security and integration
-  approve                agree to a project configuration that loosens the safety policy
+  approve [url]          agree to a project configuration that loosens the safety policy
   verify                 compare the installed files with the release manifest
   mcp                    serve AI assistants over stdio
 
@@ -74,16 +78,14 @@ Options for sandbox
 Exit codes: 0 passed, 1 problems found or incomplete, 2 could not run
 `;
 
-/** Page text may contain terminal escape sequences. */
-// biome-ignore lint/suspicious/noControlCharactersInRegex: stripping them is the purpose
-const plain = (s: string): string => s.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, '');
-
 const summary = (r: Report, dir: string): string => {
   const lines = [
     `\n${r.verdict.toUpperCase()}  ${r.entries.length} controls on ${r.screens.length} screens, coverage ${r.completeness}, ${(r.durationMs / 1000).toFixed(1)} s`,
   ];
   const counts = STATUSES.filter((s) => r.counts[s]).map((s) => `${s} ${r.counts[s]}`);
   if (counts.length) lines.push(counts.join('  '));
+  for (const g of r.gaps.slice(0, 5)) lines.push(`  ${g}`);
+  if (r.gaps.length > 5) lines.push(`  ${r.gaps.length - 5} more screens or scenarios were not tested`);
   for (const f of r.findings.slice(0, 15)) lines.push(`  ${f.severity.padEnd(8)} ${f.rule.padEnd(22)} ${f.screen}  ${f.title}`);
   if (r.findings.length > 15) lines.push(`  ${r.findings.length - 15} more in the report`);
   const failed = r.scenarios.filter((s) => s.status === 'failed');
@@ -92,7 +94,13 @@ const summary = (r: Report, dir: string): string => {
   // Inside the sandbox the project is mounted at /work; print the real path.
   const project = process.env.CORESWEEP_PROJECT;
   lines.push(`Report: ${project ? join(dir, 'report.html').replace(/^\/work/, () => project) : join(dir, 'report.html')}`);
-  return plain(lines.join('\n'));
+  return lines.map((l, i) => (i ? line(l) : plain(l))).join('\n');
+};
+
+/** Tells the GitHub action which directories this run has made. */
+const announce = (cwd: string, dir: string): void => {
+  const list = process.env.CORESWEEP_RUN_LIST;
+  if (list) appendFileSync(list, `${relative(cwd, dir).replaceAll('\\', '/')}\n`);
 };
 
 async function main(argv: string[]): Promise<number> {
@@ -127,7 +135,7 @@ async function main(argv: string[]): Promise<number> {
     return v.help ? 0 : 2;
   }
   const log = (l: string) => {
-    if (!v.quiet) console.log(plain(redact(l, secretsIn(process.env))));
+    if (!v.quiet) console.log(line(redact(l, secretsIn(process.env))));
   };
   const minutes = v.minutes === undefined ? undefined : Number(v.minutes);
   if (minutes !== undefined && !(minutes > 0)) throw new ConfigError('--minutes needs a positive number');
@@ -162,6 +170,7 @@ async function main(argv: string[]): Promise<number> {
         });
         if (browsers.length > 1) console.log(`\n== ${b} ==`);
         console.log(summary(report, dir));
+        announce(cwd, dir);
         if (report.verdict !== 'pass') code = 1;
       }
       return code;
@@ -170,6 +179,7 @@ async function main(argv: string[]): Promise<number> {
       const { runMobile } = await import('./mobile/run.js');
       const { report, dir } = await runMobile(loadApproved(), { scenarios: !v['no-scenarios'], tag: v.tag, log });
       console.log(summary(report, dir));
+      announce(cwd, dir);
       return report.verdict === 'pass' ? 0 : 1;
     }
     case 'sandbox': {
@@ -194,7 +204,7 @@ async function main(argv: string[]): Promise<number> {
       return new Promise<number>(() => {});
     }
     case 'report':
-      console.log(join(latestDir(load()), 'report.html'));
+      console.log(line(join(latestDir(load()), 'report.html')));
       return 0;
     case 'compare': {
       if (args.length !== 2) throw new ConfigError('compare needs two run directories');
@@ -211,17 +221,17 @@ async function main(argv: string[]): Promise<number> {
       const c = load();
       let report: Report | undefined;
       try {
-        report = readReport(join(latestDir(c), 'report.json'));
+        report = readRun(c.output, latestDir(c));
       } catch {
         /* scenarios alone are fine */
       }
       const files = exportTests(cwd, c, report);
-      console.log(files.length ? files.join('\n') : 'Nothing to export yet.');
+      console.log(files.length ? files.map(line).join('\n') : 'Nothing to export yet.');
       return 0;
     }
     case 'init': {
       const editors = (v.editor ?? []).map(asEditor);
-      for (const l of initProject(cwd, args[0], editors)) console.log(l);
+      for (const l of initProject(cwd, args[0], editors)) console.log(line(l));
       if (!editors.length) console.log(`Connect an assistant with: coresweep connect <${EDITORS.join('|')}>`);
       return 0;
     }
@@ -274,7 +284,7 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
     case 'approve': {
-      const c = load();
+      const c = load(args[0] ? { url: args[0] } : {});
       const list = loosened(c);
       if (!list.length) {
         console.log('The configuration does not loosen the safety policy. There is nothing to approve.');
@@ -291,7 +301,7 @@ async function main(argv: string[]): Promise<number> {
       const rl = createInterface({ input: process.stdin, output: process.stdout });
       const answer = await rl.question(
         plain(
-          `The configuration of this project takes protection away:\n${list.map((l) => `  - ${l}`).join('\n')}\nOnly continue if the app and its data are disposable.\nType "approve" to agree: `,
+          `The configuration of this project takes protection away:\n${[...list, ...approvedTarget(c)].map((l) => `  - ${line(l)}`).join('\n')}\nOnly continue if the app and its data are disposable.\nType "approve" to agree: `,
         ),
       );
       rl.close();
@@ -300,14 +310,16 @@ async function main(argv: string[]): Promise<number> {
         return 2;
       }
       approvePolicy(cwd, c);
-      console.log('Approved for this project on this computer. Any further loosening has to be approved again.');
+      console.log(
+        'Approved for this project and this app on this computer. Another app or any further loosening has to be approved again.',
+      );
       return 0;
     }
     case 'verify': {
       const r = await verifyInstall();
       if (r.ok) console.log('All installed files match the release manifest.');
       else {
-        for (const k of ['changed', 'missing', 'added'] as const) for (const f of r[k]) console.log(`${k}: ${f}`);
+        for (const k of ['changed', 'missing', 'added'] as const) for (const f of r[k]) console.log(line(`${k}: ${f}`));
         if (r.toolsChanged) console.log('changed: MCP tool definitions');
       }
       console.log('This is a self-check. For proof of origin run: npm audit signatures');

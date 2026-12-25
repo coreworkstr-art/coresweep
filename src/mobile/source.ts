@@ -109,7 +109,11 @@ function nameOf(n: UiNode, platform: Platform): string {
     platform === 'android'
       ? n.attrs['content-desc'] || n.attrs.text || n.attrs.hint || ''
       : n.attrs.label || n.attrs.name || n.attrs.value || '';
-  if (own.trim()) return squash(own);
+  return own.trim() ? squash(own) : textIn(n, platform);
+}
+
+/** The text inside a control that does not belong to a nested one. */
+function textIn(n: UiNode, platform: Platform): string {
   const parts: string[] = [];
   const visit = (c: UiNode) => {
     if (roleOf(c, platform)) return;
@@ -136,7 +140,7 @@ function surroundings(n: UiNode, platform: Platform): string {
   return '';
 }
 
-const xpathText = (s: string): string =>
+export const xpathText = (s: string): string =>
   s.includes("'") ? (s.includes('"') ? `concat('${s.replaceAll("'", `',"'",'`)}')` : `"${s}"`) : `'${s}'`;
 
 function indexPath(n: UiNode): string {
@@ -158,6 +162,11 @@ export function hasContent(root: UiNode, appId: string): 'controls' | 'text' | '
 
 export interface MobileControl {
   element: ElementRecord;
+  node: UiNode;
+  /** Everything a person or a screen reader is told about it. These can differ. */
+  labels: string[];
+  /** Other controls in its middle, where a tap goes. */
+  under: MobileControl[];
   box: Box | undefined;
   /** Current state, used to notice whether an action had an effect. */
   checked: boolean;
@@ -167,12 +176,23 @@ export interface MobileControl {
 
 const SYSTEM = /^(?:com\.android\.systemui|com\.google\.android\.inputmethod|com\.android\.inputmethod)/;
 
-/** Interactive controls on the current screen. */
-export function controlsOf(root: UiNode, platform: Platform, screen: string, known = new Map<string, number>()): MobileControl[] {
+/** Whether something on the screen belongs to another app, such as a permission dialog. iOS does not say. */
+export const isForeign = (n: UiNode, appId: string): boolean => Boolean(appId && n.attrs.package && n.attrs.package !== appId);
+
+/** Whether a box covers the middle of another. Without positions nobody can say no. */
+const overMiddle = (box: Box | undefined, of: Box | undefined): boolean => {
+  if (!box || !of) return true;
+  const [x, y] = [of.x + of.width / 2, of.y + of.height / 2];
+  return x >= box.x && x <= box.x + box.width && y >= box.y && y <= box.y + box.height;
+};
+
+/** Interactive controls of the app on the current screen. */
+export function controlsOf(root: UiNode, platform: Platform, screen: string, appId = ''): MobileControl[] {
+  const known = new Map<string, number>();
   const out: MobileControl[] = [];
   for (const n of walk(root)) {
     const role = roleOf(n, platform);
-    if (!role || SYSTEM.test(n.attrs.package ?? '')) continue;
+    if (!role || SYSTEM.test(n.attrs.package ?? '') || isForeign(n, appId)) continue;
     if (n.attrs.displayed === 'false' || n.attrs.visible === 'false') continue;
     const box = boxOf(n);
     if (box && (box.width <= 1 || box.height <= 1)) continue;
@@ -199,7 +219,14 @@ export function controlsOf(root: UiNode, platform: Platform, screen: string, kno
     const ordinal = known.get(group) ?? 0;
     known.set(group, ordinal + 1);
     const around = surroundings(n, platform);
+    const { text = '', hint = '', label: spoken = '' } = n.attrs;
     out.push({
+      node: n,
+      under: [],
+      // The text of a field is what somebody typed.
+      labels: [...new Set([label, n.attrs['content-desc'] ?? '', hint, spoken, ...(isField ? [] : [text, textIn(n, platform)])])].filter(
+        (l) => l.trim(),
+      ),
       box,
       selected: n.attrs.selected === 'true',
       checked: n.attrs.checked === 'true' || (platform === 'ios' && role === 'switch' && n.attrs.value === '1'),
@@ -217,6 +244,10 @@ export function controlsOf(root: UiNode, platform: Platform, screen: string, kno
         ...(isField ? { inputType: n.attrs.password === 'true' || /Secure/.test(n.type) ? 'password' : 'text' } : {}),
       },
     });
+  }
+  for (const c of out) {
+    const inner = new Set(walk(c.node));
+    c.under = out.filter((o) => o !== c && inner.has(o.node) && overMiddle(o.box, c.box));
   }
   return out;
 }

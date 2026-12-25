@@ -10,7 +10,8 @@ import { BROWSERS, type Config, type Report, reportSchema } from './core/schema.
 import { reportToPlaywright, scenarioToPlaywright } from './export.js';
 import { writeInside } from './files.js';
 import { androidSdk, emulators, javaHome, systemImages, toolsDir } from './mobile/tools.js';
-import { loadScenarios } from './run.js';
+import { engineEnv, helperEnv, program, startIn } from './programs.js';
+import { loadScenarios, RUN_ID } from './run.js';
 import { VERSION } from './version.js';
 import { lacksSandbox, launch } from './web/session.js';
 
@@ -18,13 +19,27 @@ const run = promisify(execFile);
 export const PACKAGE_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 export function readReport(path: string): Report {
-  return reportSchema.parse(JSON.parse(readFileSync(path, 'utf8')));
+  const text = readFileSync(path, 'utf8');
+  try {
+    return reportSchema.parse(JSON.parse(text));
+  } catch {
+    // The parser quotes the file, which need not be a report at all.
+    throw new Error(`${path} is not a report of this version`);
+  }
 }
+
+/** The report of a run below `root`. Neither the directory nor the file may be a link that leaves it. */
+export const readRun = (root: string, dir: string): Report => readReport(inside(root, join(dir, 'report.json'), 'A report'));
 
 export function latestDir(config: Config): string {
   const f = inside(config.output, 'latest.json', 'latest.json');
   if (!existsSync(f)) throw new Error('There is no finished run yet. Start with: coresweep run');
-  const { dir } = z.object({ dir: z.string() }).parse(JSON.parse(readFileSync(f, 'utf8')));
+  let dir: string;
+  try {
+    ({ dir } = z.object({ dir: z.string().regex(RUN_ID) }).parse(JSON.parse(readFileSync(f, 'utf8'))));
+  } catch {
+    throw new Error(`${f} does not name a run. Delete it and run again.`);
+  }
   return inside(config.output, dir, 'latest run');
 }
 
@@ -33,6 +48,8 @@ export function exportTests(cwd: string, config: Config, report?: Report): strin
   const write = (name: string, text: string) => {
     files.push(writeInside(cwd, join('tests', 'coresweep', name), text, 'tests'));
   };
+  // The project can put a link in its place while the MCP server runs.
+  inside(cwd, config.scenarios, 'scenarios');
   for (const { scenario, file } of loadScenarios(config.scenarios)) {
     write(
       `${file
@@ -152,10 +169,18 @@ export async function doctor(): Promise<Check[]> {
       (e: Error) => add('web', b, false, e.message.split('\n')[0] ?? 'failed'),
     );
   }
-  const docker = await run('docker', ['info', '--format', '{{.ServerVersion}}'], { timeout: 15_000, windowsHide: true }).then(
-    (r) => r.stdout.trim(),
-    () => '',
-  );
+  const engine = program('docker');
+  const docker = engine
+    ? await run(engine, ['info', '--format', '{{.ServerVersion}}'], {
+        cwd: startIn(engine),
+        env: engineEnv(),
+        timeout: 15_000,
+        windowsHide: true,
+      }).then(
+        (r) => r.stdout.trim(),
+        () => '',
+      )
+    : '';
   add('sandbox', 'Container engine', Boolean(docker), docker ? `Docker ${docker}` : 'not running; runs use the local browser instead');
   const sdk = androidSdk();
   add('android', 'Android SDK', Boolean(sdk), sdk ?? 'install Android Studio or set ANDROID_HOME');
@@ -164,6 +189,8 @@ export async function doctor(): Promise<Check[]> {
     const images = systemImages();
     add('android', 'System image', images.length > 0, images.join(', ') || 'add one in the SDK Manager');
     const accel = await run(join(sdk, 'emulator', process.platform === 'win32' ? 'emulator-check.exe' : 'emulator-check'), ['accel'], {
+      cwd: join(sdk, 'emulator'),
+      env: helperEnv(),
       timeout: 15_000,
       windowsHide: true,
     }).then(
@@ -190,7 +217,11 @@ export async function doctor(): Promise<Check[]> {
   appium('android');
   if (process.platform === 'darwin') {
     appium('ios');
-    const sims = await run('xcrun', ['simctl', 'list', 'devices', 'available'], { timeout: 20_000 }).then(
+    const sims = await run('/usr/bin/xcrun', ['simctl', 'list', 'devices', 'available'], {
+      cwd: '/',
+      env: helperEnv(),
+      timeout: 20_000,
+    }).then(
       (r) => (r.stdout.match(/iPhone/g) ?? []).length,
       () => 0,
     );

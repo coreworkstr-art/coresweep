@@ -122,7 +122,7 @@ describe('control decisions', () => {
   it('follows links unless the GET itself is destructive', () => {
     const link = (name: string, href: string) => decide(control(name, { role: 'link', href }), policy()).verdict;
     expect(link('Orders', '/order')).toBe('act');
-    expect(link('Forgot password?', '/password/forgot')).toBe('act');
+    expect(link('Forgot password?', '/password/forgot')).toBe('guarded');
     expect(link('Bye', '/logout')).toBe('block');
     expect(link('Item', '/items/3/delete')).toBe('block');
     expect(link('Item', '/items?action=delete')).toBe('block');
@@ -143,7 +143,7 @@ describe('control decisions', () => {
   });
 
   it('types into fields, and guards risky toggles', () => {
-    expect(decide(control('Delete reason', { role: 'textbox' }), policy()).verdict).toBe('act');
+    expect(decide(control('Delete reason', { role: 'textbox', inputType: 'text' }), policy()).verdict).toBe('act');
     expect(decide(control('Deactivate account', { role: 'switch' }), policy()).verdict).toBe('guarded');
     expect(decide(control('Dark mode', { role: 'switch' }), policy()).verdict).toBe('act');
     expect(decide(control('Deactivate account', { role: 'checkbox' }), policy({ allow: ['account'] })).verdict).toBe('act');
@@ -171,7 +171,7 @@ describe('request guard', () => {
     );
 
   it.each([
-    ['GET', '/anything/delete'],
+    ['GET', '/items?deleted=true'],
     ['HEAD', '/x'],
     ['OPTIONS', '/x'],
     ['POST', '/tasks'],
@@ -184,6 +184,7 @@ describe('request guard', () => {
   ])('allows %s %s', (m, u) => expect(judge(m, u).ok).toBe(true));
 
   it.each<[string, string, Risk]>([
+    ['GET', '/anything/delete', 'delete'],
     ['DELETE', '/tasks/1', 'delete'],
     ['delete', '/tasks/1', 'delete'],
     ['POST', '/tasks/1/delete', 'delete'],

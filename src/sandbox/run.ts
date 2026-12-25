@@ -5,6 +5,7 @@ import { join, relative, resolve } from 'node:path';
 import { PACKAGE_ROOT } from '../commands.js';
 import { ConfigError, inside, loosened, policyHash } from '../config.js';
 import type { Config } from '../core/schema.js';
+import { engineEnv, program, startIn } from '../programs.js';
 import { VERSION } from '../version.js';
 
 export interface SandboxOptions {
@@ -31,11 +32,17 @@ export function plan(id: string, runner: string, app: string, cwd: string, confi
   // On Linux bind mounts keep their owner, so the runner takes the caller's id.
   const uid = process.platform === 'linux' ? process.getuid?.() || 1001 : 1001;
   const output = `/work/${relative(cwd, resolve(cwd, config.output)).replaceAll('\\', '/')}`;
+  const url = `http://${APP_HOST}:${o.port}${config.url ? new URL(config.url).pathname : '/'}`;
   const proxyEnv = proxied
     ? ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy'].flatMap((k) => ['-e', `${k}=http://proxy:8080`])
     : [];
+  // Values for scenarios. Docker takes them from its own environment, so they stay out of the command line.
+  const passed = Object.keys(process.env).filter((k) =>
+    /^CORESWEEP_(?!HOME$|AUTHORIZED_HOSTS$|APPROVED_POLICY$|ISOLATION$|PROJECT$|RUN_LIST$|APPIUM_SERVER$)\w+$/.test(k),
+  );
   return {
     net,
+    passed,
     names: { app: `${net}-app`, ready: `${net}-ready`, proxy: `${net}-proxy`, runner: `${net}-runner` },
     // An internal network has no route to the internet or to the host.
     network: ['network', 'create', '--internal', '--label', 'coresweep=1', net],
@@ -121,24 +128,33 @@ export function plan(id: string, runner: string, app: string, cwd: string, confi
       '-e',
       'CI=1',
       // The person's approval is stored on the host, where the container cannot see it.
-      ...(loosened(config).length ? ['-e', `CORESWEEP_APPROVED_POLICY=${policyHash(config)}`] : []),
+      // It names the address, and in here the app has another one.
+      ...(loosened(config).length ? ['-e', `CORESWEEP_APPROVED_POLICY=${policyHash({ ...config, url })}`] : []),
       '-e',
       `CORESWEEP_PROJECT=${cwd}`,
-      ...Object.keys(process.env)
-        .filter((k) => /^CORESWEEP_(?!HOME$|AUTHORIZED_HOSTS$|APPROVED_POLICY$|ISOLATION$|PROJECT$)\w+$/.test(k))
-        .flatMap((k) => ['-e', k]),
+      ...passed.flatMap((k) => ['-e', k]),
       runner,
       'run',
-      `http://${APP_HOST}:${o.port}${config.url ? new URL(config.url).pathname : '/'}`,
+      url,
       ...(o.minutes ? ['--minutes', String(o.minutes)] : []),
       ...(o.browser ? ['--browser', o.browser] : []),
     ],
   };
 }
 
-function docker(args: string[], quiet = true): Promise<{ code: number; out: string }> {
+const NO_DOCKER = 'Docker was not found. Install it, or use "coresweep run" with a local browser.';
+
+/** `env`: names of variables that only this one command may see. */
+function docker(args: string[], quiet = true, env: string[] = []): Promise<{ code: number; out: string }> {
   return new Promise((done, reject) => {
-    const p = spawn('docker', args, { stdio: quiet ? ['ignore', 'pipe', 'pipe'] : 'inherit', windowsHide: true });
+    const file = program('docker');
+    if (!file) throw new ConfigError(NO_DOCKER);
+    const p = spawn(file, args, {
+      cwd: startIn(file),
+      env: engineEnv(Object.fromEntries(env.map((k) => [k, process.env[k] ?? '']))),
+      stdio: quiet ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+      windowsHide: true,
+    });
     let out = '';
     p.stdout?.on('data', (d) => {
       out += d;
@@ -146,7 +162,7 @@ function docker(args: string[], quiet = true): Promise<{ code: number; out: stri
     p.stderr?.on('data', (d) => {
       out += d;
     });
-    p.on('error', () => reject(new ConfigError('Docker was not found. Install it, or use "coresweep run" with a local browser.')));
+    p.on('error', () => reject(new ConfigError(NO_DOCKER)));
     p.on('close', (code) => done({ code: code ?? 1, out }));
   });
 }
@@ -223,7 +239,7 @@ export async function runSandbox(cwd: string, config: Config, o: SandboxOptions,
     const problem = await Promise.race([answered, stopped]);
     waiting = false;
     if (problem) throw new Error(`The app ${problem}. Its last output:\n${(await docker(['logs', '--tail', '20', p.names.app])).out}`);
-    return (await docker(p.runner, false)).code;
+    return (await docker(p.runner, false, p.passed)).code;
   } finally {
     await docker(['rm', '-f', '-v', p.names.ready, p.names.runner, p.names.app, p.names.proxy]);
     await docker(['network', 'rm', p.net]);

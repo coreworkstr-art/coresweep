@@ -38,9 +38,11 @@ npx coresweep setup ios
 
 On the web CoreSweep judges every request. In a native app it cannot see them, so the emulator is offline by default. An app that needs its server will show its offline screens.
 
-`"network": "on"` keeps the connection. Then controls with an unclear effect, such as "Submit", are blocked, because nobody could stop the request. Use it only with a disposable test backend, and let the user make that choice. The setting needs a person's approval through `npx coresweep approve`.
+`"network": "on"` keeps the connection. Then controls with an unclear effect, such as "Submit", "Save" or "Next", are blocked, because nobody could stop the request. A person can permit them with `"allow": ["unknown"]`. Use it only with a disposable test backend, and let the user make that choice. The setting needs a person's approval through `npx coresweep approve`.
 
-The iOS simulator shares the network of the Mac and cannot be taken offline.
+A scenario can take the device offline. `offline: false` only works with `"network": "on"`. It fails if the scenario has used a control with an unclear effect in the meantime, because the app could then send what it had to keep back. The next scenario starts with cleared app data.
+
+The iOS simulator shares the network of the Mac and cannot be taken offline, so the same controls are always blocked there.
 
 ## What is checked
 

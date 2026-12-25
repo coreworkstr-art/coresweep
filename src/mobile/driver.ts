@@ -14,7 +14,7 @@ export class Device {
     readonly size: { width: number; height: number },
   ) {}
 
-  static async open(cfg: MobileConfig): Promise<Device> {
+  static async open(cfg: MobileConfig, server: string): Promise<Device> {
     const caps: Record<string, unknown> =
       cfg.platform === 'android'
         ? {
@@ -23,6 +23,8 @@ export class Device {
             'appium:app': cfg.app,
             'appium:autoGrantPermissions': false,
             'appium:noReset': false,
+            // The app starts when the connection is as configured, not before.
+            'appium:autoLaunch': false,
             'appium:disableWindowAnimation': true,
             'appium:newCommandTimeout': 180,
             'appium:uiautomator2ServerLaunchTimeout': 120_000,
@@ -41,13 +43,13 @@ export class Device {
             'appium:reduceMotion': true,
             ...(cfg.device ? { 'appium:udid': cfg.device } : {}),
           };
-    const res = (await http(`${cfg.server}/session`, 'POST', { capabilities: { alwaysMatch: caps, firstMatch: [{}] } }, 240_000)) as {
+    const res = (await http(`${server}/session`, 'POST', { capabilities: { alwaysMatch: caps, firstMatch: [{}] } }, 240_000)) as {
       sessionId: string;
       capabilities: Record<string, unknown>;
     };
     const c = res.capabilities;
     const get = (k: string) => c[k] ?? c[`appium:${k}`];
-    const base = `${cfg.server}/session/${res.sessionId}`;
+    const base = `${server}/session/${res.sessionId}`;
     // Its data is cleared before each step, so the id must come from the installed file.
     const appId = String(get('appPackage') ?? get('CFBundleIdentifier') ?? get('bundleId') ?? '');
     const rect = (await http(`${base}/window/rect`, 'GET')) as { width: number; height: number };
@@ -87,12 +89,17 @@ export class Device {
     return this.platform === 'android' ? String(await this.exec('mobile: getCurrentActivity')) : 'app';
   }
 
-  /** Starts the app from a clean state. */
-  async restart(): Promise<void> {
-    const id = { appId: this.appId, bundleId: this.appId };
+  /** Ends the app. On Android its data goes as well, and with it what it still wanted to send. */
+  async wipe(): Promise<void> {
     if (this.platform === 'android') await this.exec('mobile: clearApp', { appId: this.appId });
-    else await this.exec('mobile: terminateApp', id);
-    await this.exec('mobile: activateApp', id);
+    else await this.exec('mobile: terminateApp', { appId: this.appId, bundleId: this.appId });
+  }
+
+  /** Starts the app from a clean state, with or without a connection if that is given. */
+  async restart(online?: boolean): Promise<void> {
+    await this.wipe();
+    if (online !== undefined) await this.online(online);
+    await this.exec('mobile: activateApp', { appId: this.appId, bundleId: this.appId });
     // Until the app has drawn something, the home screen is still there and
     // looks just as settled.
     const end = Date.now() + 20_000;
@@ -226,6 +233,9 @@ export class Device {
     if (this.platform !== 'android') return [];
     const log = (await this.#call('/se/log', 'POST', { type: 'logcat' }).catch(() => [])) as { message: string }[];
     const lines = log.map((l) => l.message);
+    // "com.example.shop" must not answer for "com.example.shop.beta".
+    const app = `${this.appId.replace(/[^\w]/g, '\\$&')}(?![\\w.])`;
+    const [died, hung] = [new RegExp(`Process: ${app}`), new RegExp(`ANR in ${app}`)];
     const out: string[] = [];
     lines.forEach((l, i) => {
       if (/FATAL EXCEPTION/.test(l)) {
@@ -233,8 +243,8 @@ export class Device {
           .slice(i, i + 12)
           .filter((x) => /AndroidRuntime/.test(x))
           .map((x) => x.replace(/^.*AndroidRuntime:\s?/, ''));
-        if (block.some((b) => b.includes(`Process: ${this.appId}`))) out.push(block.join('\n'));
-      } else if (l.includes(`ANR in ${this.appId}`)) out.push(l.slice(l.indexOf('ANR in')));
+        if (block.some((b) => died.test(b))) out.push(block.join('\n'));
+      } else if (hung.test(l)) out.push(l.slice(l.indexOf('ANR in')));
     });
     return out;
   }

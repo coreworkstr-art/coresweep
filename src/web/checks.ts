@@ -8,21 +8,25 @@ import { sha256, squash } from '../core/identity.js';
 import type { Config, Finding, Severity } from '../core/schema.js';
 import { inside, writeInside } from '../files.js';
 import { facts } from './inpage.js';
-import type { Observation, Probe } from './session.js';
+import { masksOf, type Observation, type Probe } from './session.js';
 
 export type Raise = (f: Pick<Finding, 'rule' | 'severity' | 'title' | 'detail'> & { help?: string; shot?: boolean }) => Promise<void>;
 
 /** What browsers say when a request did not go through. */
-const NETWORK = /failed to fetch|networkerror|network error|network request failed|load failed|ERR_NETWORK|cross-origin request blocked/i;
+export const NETWORK =
+  /failed to fetch|networkerror|network error|network request failed|load failed|ERR_NETWORK|cross-origin request blocked/i;
 
 const HELP = 'https://playwright.dev/docs/best-practices';
 const stripOrigin = (url: string, origin: string) => (url.startsWith(origin) ? url.slice(origin.length) || '/' : url);
 
 /** Oracles that hold for every application, whatever was just done to it. */
 export async function universal(seen: Observation, origin: string, raise: Raise): Promise<boolean> {
-  // Aborted requests make healthy code fail; those symptoms are ours. A stopped
-  // tracking call to another origin only explains network messages.
-  const disturbed = seen.blocked.some((b) => b.risk !== 'external');
+  // An aborted request can make healthy code fail. What was there before it, and
+  // every answer of the server, is still about the app. A stopped tracking call
+  // to another origin only explains network messages.
+  const sound = seen.blocked.some((b) => b.risk !== 'external')
+    ? (seen.undisturbed ?? { errors: 0, consoleErrors: 0 })
+    : { errors: Number.POSITIVE_INFINITY, consoleErrors: Number.POSITIVE_INFINITY };
   const ours = (e: string) => seen.blocked.length > 0 && NETWORK.test(e);
   const absent = seen.failed.find((r) => r.kind === 'script' && r.status === 0 && !r.url.startsWith(origin));
   let faulty = false;
@@ -32,8 +36,16 @@ export async function universal(seen: Observation, origin: string, raise: Raise)
   };
   if (seen.crashed)
     await fault({ rule: 'page-crash', severity: 'critical', title: 'The page crashed', detail: 'The browser reported a renderer crash.' });
-  if (disturbed) return faulty;
-  for (const e of new Set(seen.errors)) {
+  const after = new Set([...seen.errors.slice(sound.errors), ...seen.consoleErrors.slice(sound.consoleErrors)]);
+  for (const e of after)
+    if (!ours(e))
+      await raise({
+        rule: 'error-after-block',
+        severity: 'low',
+        title: `After a stopped request: ${squash(e, 90)}`,
+        detail: `CoreSweep had stopped a request before this error appeared. It may be the result, or an error of its own: ${e}`,
+      });
+  for (const e of new Set(seen.errors.slice(0, sound.errors))) {
     if (ours(e)) continue;
     if (absent && /^ReferenceError/.test(e))
       await raise({
@@ -44,7 +56,7 @@ export async function universal(seen: Observation, origin: string, raise: Raise)
       });
     else await fault({ rule: 'uncaught-error', severity: 'high', title: squash(e, 120), detail: e });
   }
-  for (const e of new Set(seen.consoleErrors.filter((x) => !ours(x))))
+  for (const e of new Set(seen.consoleErrors.slice(0, sound.consoleErrors).filter((x) => !ours(x))))
     await raise({ rule: 'console-error', severity: 'medium', title: squash(e, 120), detail: e });
   for (const r of seen.failed) {
     const where = stripOrigin(r.url, origin).split('?')[0] ?? '';
@@ -152,7 +164,7 @@ export async function screenChecks(
         });
     }
   }
-  if (c.accessibility) await accessibility(page, raise);
+  if (c.accessibility) await accessibility(probe, raise);
   if (c.keyboard) await keyboard(page, raise);
   if (c.responsive) await responsive(page, config, raise);
   if (c.visual) await visual(page, config, screen, raise, notes);
@@ -161,9 +173,16 @@ export async function screenChecks(
 
 const IMPACT: Record<string, Severity> = { critical: 'high', serious: 'medium', moderate: 'low', minor: 'info' };
 
-async function accessibility(page: Page, raise: Raise): Promise<void> {
-  const result = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa']).analyze();
-  for (const v of result.violations) {
+/** Violations of WCAG 2.2 level AA. The checker opens an empty window for its own work. */
+export const violations = async (probe: Probe) =>
+  (
+    await probe.lend(() =>
+      new AxeBuilder({ page: probe.page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa']).analyze(),
+    )
+  ).violations;
+
+async function accessibility(probe: Probe, raise: Raise): Promise<void> {
+  for (const v of await violations(probe)) {
     const nodes = v.nodes.slice(0, 5).map((n) => `${n.target.join(' ')}: ${squash(n.html, 160)}`);
     await raise({
       rule: `a11y/${v.id}`,
@@ -288,7 +307,7 @@ async function visual(page: Page, config: Config, screen: string, raise: Raise, 
   const root = join(config.scenarios, '..');
   const name = join('baselines', `${config.browser}-${process.platform}-${sha256(screen).slice(0, 12)}.png`);
   const file = inside(root, name, 'A visual baseline');
-  const shot = await page.screenshot({ animations: 'disabled', caret: 'hide', mask: [page.locator('input,textarea,[data-sensitive]')] });
+  const shot = await page.screenshot({ animations: 'disabled', caret: 'hide', mask: masksOf(page) });
   if (!existsSync(file)) {
     writeInside(root, name, shot, 'A visual baseline');
     notes(`Visual baseline created for ${screen}`);

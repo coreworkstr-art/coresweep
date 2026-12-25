@@ -66,10 +66,12 @@ A plain string is what a user would call the control or text. When it matches mo
 
 Every step waits for its target, so there is no `sleep`.
 
+A control counts as `verified` when a step used it and a later expectation passed. Hovering is not enough. An expectation never falls back to a similar control, so update it when a text changes. The scenario fails when a step leads to another origin.
+
 ## Secrets
 
 `${env.CORESWEEP_NAME}` reads an environment variable. Only names that start with `CORESWEEP_` can be read. Their values are removed from reports, and no screenshot is taken on mobile after one was used.
 
 ## Safety
 
-Scenarios obey the same policy as a sweep. A step that would buy, delete or send something fails with the name of the risk category. A person can allow that category in `coresweep.config.json` for a disposable test account and confirm it with `npx coresweep approve`.
+Scenarios obey the same policy as a sweep. A step that would buy, delete or send something fails with the name of the risk category. After a step with an unclear label, such as "OK", requests that change state stay blocked until the next `goto` or `reload`. If a cookie banner comes first, add `reload: true` after the step that closes it. A person can allow that category in `coresweep.config.json` for a disposable test account and confirm it with `npx coresweep approve`.

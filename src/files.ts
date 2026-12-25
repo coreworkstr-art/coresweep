@@ -4,7 +4,7 @@ import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 
 export class ConfigError extends Error {}
 
-const outside = (root: string, path: string): boolean => {
+export const outside = (root: string, path: string): boolean => {
   const r = relative(root, path);
   return r === '..' || r.startsWith(`..${sep}`) || isAbsolute(r);
 };

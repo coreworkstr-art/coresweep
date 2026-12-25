@@ -81,8 +81,8 @@ describe.runIf(device)('Android app', () => {
   it('runs scenarios with the same policy', async () => {
     const m = config.mobile;
     if (!m) throw new Error('unreachable');
-    const stop = await ensureAppium(m, () => {});
-    const d = await Device.open(m);
+    const appium = await ensureAppium(m, () => {});
+    const d = await Device.open(m, appium.server);
     const run = (steps: string) =>
       runMobileScenario(parseScenario(`name: t\nsteps:\n${steps.replace(/^/gm, '  ')}`), 'x.yaml', d, config, ws.dir);
     try {
@@ -98,7 +98,7 @@ describe.runIf(device)('Android app', () => {
       expect((await run('- expect: { visible: Nowhere }')).error).toMatch(/was not found/);
     } finally {
       await d.close();
-      await stop();
+      await appium.stop();
     }
   }, 240_000);
 });
