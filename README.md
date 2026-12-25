@@ -34,7 +34,7 @@ npx coresweep connect cursor     # or claude, vscode, codex, gemini, windsurf, z
 Claude Code can install the plugin, which contains both the MCP server and the skill:
 
 ```text
-/plugin marketplace add OWNER/coresweep
+/plugin marketplace add coreworkstr-art/coresweep
 /plugin install coresweep@coresweep
 ```
 
@@ -48,7 +48,7 @@ permissions:
 steps:
   - uses: actions/checkout@v7
   - run: npm ci && npm run build
-  - uses: OWNER/coresweep@v0.1.0
+  - uses: coreworkstr-art/coresweep@v0.1.0
     with:
       start: npm run preview
       url: http://localhost:4173

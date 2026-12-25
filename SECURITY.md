@@ -22,9 +22,9 @@ A destructive control that CoreSweep did not recognise is a bug worth reporting 
 
 ```sh
 npm audit signatures                                   # registry signature and provenance
-gh attestation verify coresweep-<version>.tgz --repo OWNER/coresweep \
-  --signer-workflow OWNER/coresweep/.github/workflows/build.yml
-gh attestation verify coresweep-<version>.tgz --repo OWNER/coresweep \
+gh attestation verify coresweep-<version>.tgz --repo coreworkstr-art/coresweep \
+  --signer-workflow coreworkstr-art/coresweep/.github/workflows/build.yml
+gh attestation verify coresweep-<version>.tgz --repo coreworkstr-art/coresweep \
   --predicate-type https://cyclonedx.org/bom           # list of the packages inside
 npx coresweep verify                                   # installed files against the release manifest
 ```
