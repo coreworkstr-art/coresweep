@@ -9,6 +9,8 @@ permissions:
   contents: read
 jobs:
   codeql:
+    # GitHub offers this for private repositories only with a paid plan.
+    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -28,7 +30,7 @@ jobs:
       - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
 
   dependencies:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && !github.event.repository.private
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

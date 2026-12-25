@@ -3,6 +3,12 @@
   "version": "0.1.0",
   "description": "Autonomous end-to-end testing for web and mobile apps, with a coverage ledger that accounts for every element. Works with any AI coding assistant through MCP and Agent Skills.",
   "license": "Apache-2.0",
+  "homepage": "https://github.com/coreworkstr-art/coresweep#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/coreworkstr-art/coresweep.git"
+  },
+  "bugs": "https://github.com/coreworkstr-art/coresweep/issues",
   "type": "module",
   "bin": {
     "coresweep": "dist/cli.js"

@@ -8,6 +8,8 @@ on:
 permissions: {}
 jobs:
   scorecard:
+    # GitHub offers this for private repositories only with a paid plan.
+    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
