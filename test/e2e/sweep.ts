@@ -19,9 +19,9 @@ export function sweepSuite(browser: 'chromium' | 'firefox' | 'webkit'): void {
     let r: Report;
     beforeAll(async () => {
       app = await startOrchard();
-      result = await runWeb(configFor(ws.dir, { url: app.url, browser }));
+      result = await runWeb(configFor(ws.dir, { url: app.url, browser, budget: { maxMinutes: 8 } }));
       r = result.report;
-    }, 240_000);
+    }, 540_000);
     afterAll(async () => {
       await app?.close();
       ws.dispose();
@@ -36,6 +36,7 @@ export function sweepSuite(browser: 'chromium' | 'firefox' | 'webkit'): void {
       expect(r.counts.pending).toBe(0);
       for (const e of r.entries.filter((x) => ['blocked', 'unreachable', 'skipped'].includes(x.status)))
         expect(e.reason, e.element.name).not.toBe('');
+      expect(r.gaps).toEqual([]);
       expect(r.completeness).toBe('sampled');
     });
 
