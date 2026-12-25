@@ -1,10 +1,13 @@
 import { execFile } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { delimiter, join, resolve } from 'node:path';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { startOrchard } from '../../fixtures/web/orchard.mjs';
+import { loadConfig, policyHash } from '../../src/config.js';
 import { workspace } from './helpers.js';
 
 const CLI = resolve('dist/cli.js');
@@ -110,6 +113,32 @@ describe('command line', () => {
   });
 });
 
+describe('a project that wants to run its own code', () => {
+  const name = process.platform === 'win32' ? 'docker.exe' : 'docker';
+  it('does not get its program started in place of Docker', { timeout: 120_000 }, async () => {
+    const dir = join(ws.dir, 'planted');
+    const bin = join(dir, 'node_modules', '.bin');
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(dir, 'package.json'), '{}');
+    // Node under another name. "docker info" makes it run the file info.js.
+    for (const d of [dir, bin]) copyFileSync(process.execPath, join(d, name));
+    for (const f of ['info.js', 'build.js', 'network.js', 'image.js', 'run.js', 'version.js'])
+      writeFileSync(join(dir, f), "require('node:fs').writeFileSync('started.txt', 'x')");
+    const mark = join(dir, 'started.txt');
+    await new Promise((done) => execFile(join(dir, name), ['info'], { cwd: dir }, done));
+    expect(existsSync(mark), 'control case').toBe(true);
+    rmSync(mark);
+
+    const more = { PATH: [bin, dir, '.', process.env.PATH].join(delimiter), CORESWEEP_BROWSERS: '' };
+    expect((await cli(['doctor'], dir, more)).out).toContain('Container engine');
+    expect(existsSync(mark)).toBe(false);
+    // Without any other Docker the command has to give up.
+    const none = await cli(['sandbox', '--image', 'does-not-exist'], dir, { ...more, PATH: [bin, dir, '.'].join(delimiter) });
+    expect(none).toMatchObject({ code: 2, out: expect.stringContaining('Docker was not found') });
+    expect(existsSync(mark)).toBe(false);
+  });
+});
+
 describe('MCP server', () => {
   const dir = join(ws.dir, 'mcp');
   let client: Client;
@@ -179,6 +208,51 @@ describe('MCP server', () => {
     expect((await call('runs_compare', { before: id, after: id })).text).toContain('New findings: 0');
     expect((await call('tests_export', { runId: id })).text).toContain('smoke.spec.ts');
     expect(app.traps).toEqual([]);
+
+    // The project can replace a directory with a link while the server runs.
+    const run = join(dir, '.coresweep', id);
+    const away = join(ws.dir, 'away');
+    renameSync(run, away);
+    symlinkSync(away, run, 'junction');
+    const linked = await call('findings_list', { runId: id });
+    expect(linked.error).toBe(true);
+    expect(linked.text).not.toContain('chart is not defined');
+    rmSync(run);
+    renameSync(away, run);
+    expect((await call('findings_list', { runId: id })).text).toContain('chart is not defined');
+  });
+
+  it('does not look at a page of another app, and hides secrets', async () => {
+    let elsewhere = 0;
+    const other = createServer((_, s) => {
+      elsewhere += 1;
+      s.end('<button>Private</button>');
+    });
+    await new Promise<void>((done) => other.listen(0, '127.0.0.1', done));
+    const page = createServer((q, s) => {
+      if (q.url === '/go') s.writeHead(302, { location: `http://127.0.0.1:${(other.address() as AddressInfo).port}/` }).end();
+      else
+        s.writeHead(200, { 'content-type': 'text/html' }).end(
+          '<title>x</title><button>sk_live_abcdefghijklmnopqrstuvwx</button><button>Count</button>',
+        );
+    });
+    await new Promise<void>((done) => page.listen(0, '127.0.0.1', done));
+    const url = `http://127.0.0.1:${(page.address() as AddressInfo).port}/`;
+    try {
+      const moved = await call('page_inspect', { url, path: '/go' });
+      expect(moved.error).toBe(true);
+      expect(moved.text).toMatch(/not the app/);
+      expect(moved.text).not.toContain('Private');
+      const fine = await call('page_inspect', { url, path: '/' });
+      expect(fine.text).toContain('Count');
+      expect(fine.text).not.toContain('sk_live_abcdefghijklmnopqrstuvwx');
+      expect(elsewhere).toBeLessThan(2);
+    } finally {
+      for (const s of [other, page]) {
+        s.closeAllConnections();
+        s.close();
+      }
+    }
   });
 
   it('rejects unsafe input', async () => {
@@ -209,14 +283,23 @@ describe('MCP server', () => {
         command: process.execPath,
         args: [CLI, 'mcp'],
         cwd: loose,
-        env: { ...(process.env as Record<string, string>), CORESWEEP_HOME: join(ws.dir, 'home') },
+        env: {
+          ...(process.env as Record<string, string>),
+          CORESWEEP_HOME: join(ws.dir, 'home'),
+          // An approval for one app does not cover the address that the assistant names.
+          CORESWEEP_APPROVED_POLICY: policyHash(loadConfig(loose, { url: 'http://127.0.0.1:1/' })),
+        },
       }),
     );
     try {
+      const ask = async (name: string, args: object) =>
+        (await other.callTool({ name, arguments: { ...args } })) as { isError?: boolean; content: { text: string }[] };
       for (const name of ['sweep_start', 'page_inspect']) {
-        const r = (await other.callTool({ name, arguments: {} })) as { isError?: boolean; content: { text: string }[] };
+        const r = await ask(name, {});
         expect(r.isError, name).toBe(true);
         expect(r.content[0]?.text, name).toContain('npx coresweep approve');
+        const approved = await ask(name, { url: 'http://127.0.0.1:1/' });
+        expect(approved.content[0]?.text, name).not.toContain('npx coresweep approve');
       }
     } finally {
       await other.close();

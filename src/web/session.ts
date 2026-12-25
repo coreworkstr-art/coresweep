@@ -1,20 +1,43 @@
 import { existsSync } from 'node:fs';
+import { gunzipSync } from 'node:zlib';
 import type {
   Browser,
   BrowserContext,
   BrowserContextOptions,
   ConsoleMessage,
   Dialog,
+  ElementHandle,
   FrameLocator,
+  JSHandle,
   Locator,
   Page,
   Request,
+  Response,
+  Route,
 } from 'playwright';
 import * as pw from 'playwright';
 import { sameName } from '../core/identity.js';
-import { judgeRequest, riskOfText } from '../core/policy.js';
+import { type Decision, decide, judgeRequest, riskOfText, risksOf, strictest } from '../core/policy.js';
+import { redact, secretsIn } from '../core/redact.js';
 import type { Config, Risk, Step } from '../core/schema.js';
-import { recorder, textsOf } from './inpage.js';
+import { collect, type RawElement, recorder, textsOf } from './inpage.js';
+import {
+  CLOSE_NOTE,
+  EXIT_NOTE,
+  EXIT_SEEN,
+  isWithheld,
+  PRELUDE_PATH,
+  plainUrl,
+  preludeFor,
+  restrict,
+  SHARED_NOTE,
+  sealExit,
+  WORKER_NOTE,
+  WORKER_STARTED,
+  withhold,
+  withholdArgs,
+  workerType,
+} from './workers.js';
 
 export const FRAME_SEP = ' >>> ';
 
@@ -31,6 +54,8 @@ export interface SeenRequest {
   status: number;
   body: string;
   kind: string;
+  /** It was on its way while a scenario had cut the connection. */
+  offline?: boolean;
 }
 
 /** Everything observed on one page since the last {@link Probe.reset}. */
@@ -45,6 +70,10 @@ export interface Observation {
   popups: number;
   navigations: number;
   crashed: boolean;
+  /** Errors that only exist because CoreSweep took a feature away. */
+  withheld: number;
+  /** How many errors were there when the first request was stopped. Later ones can be its result. */
+  undisturbed?: { errors: number; consoleErrors: number };
 }
 
 const empty = (): Observation => ({
@@ -58,7 +87,105 @@ const empty = (): Observation => ({
   popups: 0,
   navigations: 0,
   crashed: false,
+  withheld: 0,
 });
+
+/** The page left the app for another origin, which nobody has allowed. */
+export class AwayError extends Error {
+  constructor(
+    origin: string,
+    readonly landed: string,
+  ) {
+    super(`${origin} redirects to ${landed}, which is not the app`);
+  }
+}
+
+/** The policy does not permit a control as it is now, right before its use. */
+export class RefusedError extends Error {
+  constructor(readonly decision: Decision) {
+    super(decision.reason);
+  }
+}
+
+/** Something took too long, or went on after the run was cancelled. */
+export class LateError extends Error {
+  constructor(
+    message: string,
+    readonly cancelled = false,
+  ) {
+    super(message);
+  }
+}
+
+/** How long work may go on after the run was cancelled. */
+const CANCEL_GRACE = 5000;
+
+/** Waits for work inside a page, but not for ever: a page can keep its main thread busy. */
+export async function within<T>(ms: number, what: string, work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  let stop = () => {};
+  const late = new Promise<never>((_, fail) => {
+    timer = setTimeout(() => fail(new LateError(`${what} did not answer within ${Math.round(ms / 1000)} s`)), ms);
+    stop = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => fail(new LateError('The run was cancelled', true)), CANCEL_GRACE);
+    };
+    if (signal?.aborted) stop();
+    else signal?.addEventListener('abort', stop, { once: true });
+  });
+  try {
+    return await Promise.race([work, late]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', stop);
+  }
+}
+
+/** Closes a page or a browser. One that does not answer any more is left behind. */
+export const closeSoon = (thing: { close(): Promise<void> }): Promise<void> => within(10_000, 'The browser', thing.close()).catch(() => {});
+
+/** Where a screen can show what somebody typed or chose, in all its frames. */
+const PRIVATE = 'input,textarea,select,[contenteditable]:not([contenteditable="false" i]),[data-sensitive]';
+export const masksOf = (page: Page): Locator[] => page.frames().map((f) => f.locator(PRIVATE));
+
+/** A binary message as text, or undefined if it is something else. */
+function readable(data: string | Buffer): string | undefined {
+  if (typeof data === 'string') return data;
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(data);
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: binary formats are full of them, text is not
+    return /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(text) ? undefined : text;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Bodies of these types are binary by nature. Their request is judged by its address. */
+const BINARY = /^(?:image|audio|video|font)\/|^application\/(?:octet-stream|pdf|zip|wasm|grpc|(?:x-|vnd\.google\.)?protobuf|vnd\.)/;
+
+const unzipped = (raw: Buffer): Buffer | undefined => {
+  try {
+    return gunzipSync(raw, { maxOutputLength: 4_000_000 });
+  } catch {
+    return undefined;
+  }
+};
+
+/** The body of a request as text, and whether there is more in it than anybody can read. */
+export function bodyOf(raw: Buffer | null, contentType = ''): { body: string | null; unreadable: boolean } {
+  if (!raw) return { body: null, unreadable: false };
+  const bytes = raw[0] === 0x1f && raw[1] === 0x8b ? unzipped(raw) : raw;
+  const text = bytes && readable(bytes);
+  if (text !== undefined) return { body: text, unreadable: false };
+  const body = raw.toString('utf8');
+  const type = contentType.trim().toLowerCase();
+  // The names and texts of a form stay readable next to an uploaded file.
+  const known = type.startsWith('multipart/form-data') ? /^\s*--/.test(body) : BINARY.test(type);
+  return { body, unreadable: !known };
+}
+
+/** How long a page that is being left can take to send its last requests. */
+const LAST_WORDS = 200;
 
 /** The first request of a new window arrives before the window has a frame. */
 function isTopLevel(r: Request): boolean {
@@ -114,10 +241,20 @@ export async function launch(config: Pick<Config, 'browser'>, headed = false): P
 /** One isolated browser page plus the guard that watches its traffic. */
 export class Probe {
   seen: Observation = empty();
-  /** While true, every state-changing request is aborted. */
-  guarded = false;
   readonly allBlocked: Blocked[] = [];
+  /** What a reader of the report should know about this page. */
+  readonly notes = new Set<string>();
   #inflight = new Set<Request>();
+  #held = false;
+  /** The document in which a link raised the guard. When it is gone, the link has done its work. */
+  #until: JSHandle | undefined;
+  /** Requests that were on their way while the connection was cut. */
+  #cut = new WeakSet<Request>();
+  #offline = false;
+  /** The address of a page of the app that could not be loaded. */
+  #lost: string | undefined;
+  /** How many of our own tools may open a window at the moment. */
+  #lent = 0;
 
   private constructor(
     readonly context: BrowserContext,
@@ -139,6 +276,8 @@ export class Probe {
     });
     context.setDefaultTimeout(5000);
     context.setDefaultNavigationTimeout(20000);
+    await context.addInitScript(withhold, withholdArgs);
+    if (config.browser === 'chromium') await context.addInitScript(sealExit, EXIT_SEEN);
     await context.addInitScript(recorder);
     const page = await context.newPage();
     const probe = new Probe(context, page, origin, config);
@@ -147,32 +286,184 @@ export class Probe {
     return probe;
   }
 
+  /** Whether every state-changing request is aborted. */
+  get held(): boolean {
+    return this.#held;
+  }
+
+  /**
+   * Aborts every state-changing request from now on, because a control with an
+   * unclear effect is used. Nobody knows when that effect comes, so this lasts
+   * until CoreSweep loads another document and the page is gone.
+   */
+  hold(): void {
+    this.#held = true;
+    this.#until = undefined;
+  }
+
+  /** A link leads to another page. Once that has replaced this one, the page is as good as opened by its address. */
+  async #holdForLink(): Promise<void> {
+    if (this.#held && !this.#until) return;
+    this.#held = true;
+    this.#until = await this.page.evaluateHandle(() => document);
+  }
+
+  async #afterLink(): Promise<void> {
+    const old = this.#until;
+    if (!old) return;
+    const gone = await old.evaluate(() => false).catch(() => true);
+    if (!gone || this.#until !== old) return;
+    await new Promise((r) => setTimeout(r, LAST_WORDS));
+    this.#until = undefined;
+    this.#held = false;
+  }
+
+  /** Windows of the app are closed at once, so what one of them still wants to write was never looked at. */
+  #fromWindow(r: Request): boolean {
+    try {
+      return !r.isNavigationRequest() && r.frame().page() !== this.page;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Cuts the connection of the page, or restores it. */
+  async setOffline(offline: boolean): Promise<void> {
+    if (offline) this.#offline = true;
+    await this.context.setOffline(offline);
+    this.#offline = offline;
+  }
+
+  /** The other origin on which the page ended up, if any. */
+  away(): string | undefined {
+    const u = URL.parse(this.page.url());
+    return u && /^https?:$/.test(u.protocol) && u.origin !== this.origin ? u.origin : undefined;
+  }
+
+  /** Throws if the page is not on the app any more. */
+  stay(): void {
+    const away = this.away();
+    if (away) throw new AwayError(this.origin, away);
+  }
+
+  /** Throws unless a page of the app is open. On an error page of the browser everything is absent. */
+  here(): void {
+    this.stay();
+    if (this.#lost !== undefined) throw new Error(`${this.#lost} could not be loaded`);
+    if (URL.parse(this.page.url())?.origin !== this.origin) throw new Error('no page of the app is open');
+  }
+
+  /**
+   * Judges a control as it is now, right before its use. Its label may have
+   * changed since it was listed. Throws if the policy does not permit it.
+   */
+  async permit(loc: Locator | ElementHandle<Element>): Promise<Decision> {
+    this.stay();
+    await this.#afterLink();
+    const raw = await (loc as Locator).evaluate(collect as (e: Element) => RawElement[]);
+    const { policy } = this.config;
+    const [first, ...rest] = raw.flatMap((r) => {
+      const el = { role: r.role, name: r.name, context: r.context, locators: r.locators, inputType: r.inputType, href: r.href };
+      // A label for screen readers can say something else than the text on the button.
+      return [decide(el, policy), ...(risksOf(r.shown, policy.dangerWords).length ? [decide({ ...el, name: r.shown }, policy)] : [])];
+    });
+    if (!first) throw new Error('The control could not be read');
+    const decision = strictest(first, ...rest);
+    if (decision.verdict === 'block') throw new RefusedError(decision);
+    if (decision.verdict === 'guarded') {
+      const [{ role, href } = { role: '', href: '' }] = raw;
+      if (role === 'link' && href && !/^(?:#|javascript:)/i.test(href)) await this.#holdForLink();
+      else this.hold();
+    }
+    return decision;
+  }
+
+  /**
+   * Uses a control. Playwright looks for an element and waits for it at every
+   * call, so a judged control could be another one by the time it is used. Here
+   * the waiting comes first, then the policy, then the use of that very element.
+   */
+  async use<T>(
+    loc: Locator,
+    act: (h: ElementHandle<Element>) => Promise<T>,
+    { mouse = false, state = 'enabled' as 'enabled' | 'editable' | '', judge = true, timeout = 5000 } = {},
+  ): Promise<T> {
+    // Some pages draw their controls anew all the time.
+    const end = Date.now() + 2 * timeout;
+    for (;;) {
+      const h = (await loc.elementHandle({ timeout })) as ElementHandle<Element>;
+      let acting = false;
+      try {
+        if (mouse) await (await this.#target(h)).hover({ timeout });
+        if (state) await h.waitForElementState(state, { timeout });
+        this.stay();
+        if (judge) {
+          await this.permit(h);
+          const inner = mouse ? await this.#inMiddle(h) : undefined;
+          if (inner) await this.permit(inner);
+        }
+        acting = true;
+        return await act(h);
+      } catch (e) {
+        // The page has drawn the control anew.
+        const replaced = acting ? /not attached/ : /not attached|context was destroyed|Cannot find context|detached/i;
+        if (Date.now() > end || e instanceof RefusedError || !replaced.test(String(e))) throw e;
+      } finally {
+        await h.dispose().catch(() => {});
+      }
+    }
+  }
+
+  /** Answers for a worker script: the original with the restriction in front. */
+  async #serveWorker(route: Route, url: string, type: string): Promise<void> {
+    const res = await route.fetch({ url });
+    if (new URL(res.url()).origin !== new URL(url).origin) return route.abort('blockedbyclient');
+    return route.fulfill(await restrict(res, type));
+  }
+
   async #guard(): Promise<void> {
     const note = (b: Blocked) => {
+      if (b.risk !== 'external')
+        this.seen.undisturbed ??= { errors: this.seen.errors.length, consoleErrors: this.seen.consoleErrors.length };
       this.seen.blocked.push(b);
       this.allBlocked.push(b);
     };
     await this.context.route('**/*', async (route) => {
       const r = route.request();
-      const url = r.url();
+      const url = plainUrl(r.url());
+      const prelude = preludeFor(url);
+      if (prelude) return route.fulfill(prelude).catch(() => {});
       let v: ReturnType<typeof judgeRequest>;
       try {
+        const { body, unreadable } = bodyOf(r.postDataBuffer(), r.headers()['content-type']);
+        const isNavigation = isTopLevel(r);
         v = judgeRequest(
-          { method: r.method(), url, body: r.postData(), isNavigation: isTopLevel(r) },
+          {
+            method: r.method(),
+            url,
+            body,
+            isNavigation,
+            headers: r.headers(),
+            kind: r.resourceType(),
+            // WebKit does not tell a file or blob from no body at all.
+            unreadable: unreadable || (body === null && this.config.browser === 'webkit'),
+          },
           this.origin,
           this.config.policy,
-          this.guarded,
+          this.#held || this.#fromWindow(r),
         );
       } catch {
         // A request that cannot be judged does not leave.
         v = { ok: false, reason: 'request could not be inspected', risk: 'unknown' };
       }
+      const worker = workerType(r.url());
+      if (v.ok && worker) return this.#serveWorker(route, url, worker).catch(() => route.abort('failed').catch(() => {}));
       if (v.ok) return route.continue().catch(() => {});
       note({ method: r.method(), url, reason: v.reason, risk: v.risk });
       return route.abort('blockedbyclient').catch(() => {});
     });
     await this.context.routeWebSocket(/.*/, (ws) => {
-      const v = judgeRequest({ method: 'GET', url: ws.url() }, this.origin, { ...this.config.policy, thirdParty: 'block' }, this.guarded);
+      const v = judgeRequest({ method: 'GET', url: ws.url() }, this.origin, { ...this.config.policy, thirdParty: 'block' }, this.#held);
       if (!v.ok) {
         note({ method: 'WS', url: ws.url(), reason: v.reason, risk: v.risk });
         ws.close({ code: 1008, reason: 'blocked by CoreSweep' }).catch(() => {});
@@ -180,11 +471,12 @@ export class Probe {
       }
       const server = ws.connectToServer();
       ws.onMessage((m) => {
+        const body = readable(m);
         const verdict = judgeRequest(
-          { method: 'POST', url: ws.url(), body: typeof m === 'string' ? m : '' },
+          { method: 'POST', url: ws.url(), body, unreadable: body === undefined },
           this.origin,
           this.config.policy,
-          this.guarded,
+          this.#held,
         );
         if (verdict.ok) server.send(m);
         else note({ method: 'WS', url: ws.url(), reason: verdict.reason, risk: verdict.risk });
@@ -195,8 +487,16 @@ export class Probe {
 
   #listen(): void {
     const p = this.page;
-    p.on('pageerror', (e) => this.seen.errors.push(`${e.name}: ${e.message}`.slice(0, 500)));
+    p.on('pageerror', (e) => {
+      const text = `${e.name}: ${e.message}`;
+      if (isWithheld(text)) {
+        this.notes.add(SHARED_NOTE);
+        this.seen.withheld += 1;
+      } else this.seen.errors.push(this.#clean(text, 500));
+    });
     p.on('console', (m: ConsoleMessage) => {
+      if (m.text() === WORKER_STARTED) this.notes.add(WORKER_NOTE);
+      if (m.text() === EXIT_SEEN) this.notes.add(EXIT_NOTE);
       // The browser logs failed requests itself; those are tracked separately.
       if (
         m.type() === 'error' &&
@@ -204,13 +504,13 @@ export class Probe {
           m.text(),
         )
       )
-        this.seen.consoleErrors.push(m.text().slice(0, 500));
+        this.seen.consoleErrors.push(this.#clean(m.text(), 500));
     });
     p.on('crash', () => {
       this.seen.crashed = true;
     });
     p.on('dialog', (d: Dialog) => {
-      this.seen.dialogs.push(`${d.type()}: ${d.message()}`.slice(0, 300));
+      this.seen.dialogs.push(this.#clean(`${d.type()}: ${d.message()}`, 300));
       // Declining keeps confirm() guarded flows from running.
       (d.type() === 'alert' || d.type() === 'beforeunload' ? d.accept() : d.dismiss()).catch(() => {});
     });
@@ -218,23 +518,31 @@ export class Probe {
       this.seen.downloads += 1;
       d.cancel().catch(() => {});
     });
-    p.on('popup', (w) => {
+    // Windows that a new window opens count as well.
+    this.context.on('page', async (w) => {
+      if (this.#lent && !(await w.opener().catch(() => null))) return;
       this.seen.popups += 1;
-      w.close().catch(() => {});
+      await this.#shut(w);
     });
     p.on('framenavigated', (f) => {
       if (f === p.mainFrame()) this.seen.navigations += 1;
     });
-    p.on('request', (r) => this.#inflight.add(r));
+    p.on('request', (r) => {
+      this.#inflight.add(r);
+      if (this.#offline) this.#cut.add(r);
+    });
     const done = async (r: Request, failed: boolean) => {
       const seen = this.seen;
       const status = failed ? 0 : ((await r.response().catch(() => null))?.status() ?? 0);
-      const rec: SeenRequest = { method: r.method(), url: r.url(), status, body: r.postData() ?? '', kind: r.resourceType() };
+      const rec: SeenRequest = { method: r.method(), url: plainUrl(r.url()), status, body: r.postData() ?? '', kind: r.resourceType() };
+      if (this.#offline || this.#cut.has(r)) rec.offline = true;
       seen.requests.push(rec);
       const cancelled =
         failed &&
         /ERR_ABORTED|BLOCKED_BY_CLIENT|cancelled|NS_BINDING_ABORTED|Load request cancelled|Blocked by/i.test(r.failure()?.errorText ?? '');
-      if (!cancelled && (failed || status >= 400) && !seen.blocked.some((b) => b.url === rec.url)) seen.failed.push(rec);
+      const ours = failed && seen.blocked.some((b) => b.url === rec.url && b.method === rec.method);
+      if (!cancelled && (failed || status >= 400) && !ours) seen.failed.push(rec);
+      if (!cancelled && isTopLevel(r) && r.frame() === p.mainFrame()) this.#lost = failed ? rec.url : undefined;
     };
     // A request stays open until its answer is on record. Otherwise settle()
     // could return in between, and a check would not see the answer.
@@ -248,6 +556,38 @@ export class Probe {
 
   reset(): void {
     this.seen = empty();
+  }
+
+  /** For a tool of ours that needs a window of its own. All others are closed at once, and what is left goes at the end. */
+  async lend<T>(work: () => Promise<T>): Promise<T> {
+    this.#lent += 1;
+    try {
+      return await work();
+    } finally {
+      this.#lent -= 1;
+      if (!this.#lent) await this.#closeOthers();
+    }
+  }
+
+  async #closeOthers(): Promise<void> {
+    await Promise.all(this.context.pages().map((w) => (w === this.page ? undefined : this.#shut(w))));
+  }
+
+  /**
+   * Closes a window. Firefox and WebKit show what a page sends when it is left,
+   * but not what it sends when its window is closed. So it is left first.
+   */
+  async #shut(w: Page): Promise<void> {
+    if (this.config.browser !== 'chromium') {
+      await w.goto('about:blank', { timeout: 3000 }).catch(() => {});
+      await new Promise((r) => setTimeout(r, LAST_WORDS));
+    }
+    await closeSoon(w);
+  }
+
+  /** Values of the person are hidden before a text is cut, while they are still whole. */
+  #clean(text: string, max: number): string {
+    return redact(text, secretsIn(process.env)).slice(0, max);
   }
 
   /** DOM changes so far, embedded frames included. */
@@ -273,6 +613,7 @@ export class Probe {
     this.seen.failed = this.seen.failed.filter((r) => r.method !== 'GET');
     this.seen.errors = [];
     this.seen.consoleErrors = [];
+    if (this.seen.undisturbed) this.seen.undisturbed = { errors: 0, consoleErrors: 0 };
   }
 
   /** Waits until network and DOM have been quiet for a moment. */
@@ -292,11 +633,45 @@ export class Probe {
     }
   }
 
-  async goto(url: string): Promise<number> {
+  /**
+   * Leaves a page with the guard up. Many apps save when a page is closed, so
+   * the page has to be gone, and its last requests judged, before the guard ends.
+   */
+  async #leave(): Promise<void> {
+    await this.#closeOthers();
+    if (!this.#held) return;
+    await this.page.goto('about:blank');
+    await new Promise((r) => setTimeout(r, LAST_WORDS));
+    this.#until = undefined;
+    this.#held = false;
+  }
+
+  /** Loads a document. The page before it is gone then, and with it what it was still about to do. */
+  async #load(load: () => Promise<Response | null>): Promise<number> {
+    await this.#leave();
     this.#inflight.clear();
-    const res = await this.page.goto(url, { waitUntil: 'domcontentloaded' });
+    const res = await load();
     await this.settle(5000);
+    this.stay();
     return res?.status() ?? 200;
+  }
+
+  /** Opens an address of the app. Throws {@link AwayError} if it leads somewhere else. */
+  goto(url: string): Promise<number> {
+    return this.#load(() => this.page.goto(url, { waitUntil: 'domcontentloaded' }));
+  }
+
+  reload(): Promise<number> {
+    const [url, held] = [this.page.url(), this.#held];
+    return this.#load(() =>
+      held ? this.page.goto(url, { waitUntil: 'domcontentloaded' }) : this.page.reload({ waitUntil: 'domcontentloaded' }),
+    );
+  }
+
+  /** Goes back like a user. The empty page of {@link Probe.#leave} is no stop. */
+  async back(): Promise<void> {
+    await this.page.goBack();
+    if (this.page.url() === 'about:blank') await this.page.goBack();
   }
 
   scope(frame: string): Page | FrameLocator {
@@ -366,9 +741,9 @@ export class Probe {
     }
   }
 
-  /** Clicks like a user: a hidden checkbox is operated through its label. */
-  async click(loc: Locator): Promise<void> {
-    const label = await loc
+  /** What the mouse has to meet: the control, or its label if a style hides the control. */
+  async #target(h: ElementHandle<Element>): Promise<ElementHandle<Element>> {
+    const label = await h
       .evaluateHandle((n) => {
         const r = n.getBoundingClientRect();
         const s = getComputedStyle(n);
@@ -377,9 +752,39 @@ export class Probe {
         return hidden ? [...((n as HTMLInputElement).labels ?? [])].find((l) => l.checkVisibility() && l.offsetWidth > 2) : undefined;
       })
       .catch(() => null);
-    const shown = label?.asElement();
-    if (shown) await shown.click({ timeout: 2000 }).catch(() => loc.click());
-    else await loc.click();
+    return label?.asElement() ?? h;
+  }
+
+  /** Another control in the middle of an element, where a click on the element goes. */
+  async #inMiddle(h: ElementHandle<Element>): Promise<ElementHandle<Element> | undefined> {
+    const found = await h.evaluateHandle((n) => {
+      if (!n.isConnected) throw new Error('Element is not attached to the DOM');
+      const r = n.getBoundingClientRect();
+      const [x, y] = [r.x + r.width / 2, r.y + r.height / 2];
+      let hit = (n.getRootNode() as Document | ShadowRoot).elementFromPoint(x, y);
+      for (let next = hit?.shadowRoot?.elementFromPoint(x, y); next && next !== hit; next = hit?.shadowRoot?.elementFromPoint(x, y))
+        hit = next;
+      const control = hit?.closest(
+        'button,a[href],input,select,textarea,summary,[role=button],[role=link],[role=menuitem],[role=tab],[role=switch],[role=checkbox],[role=radio],[role=option]',
+      );
+      return control && control !== n && !control.contains(n) ? control : undefined;
+    });
+    return found.asElement() ?? undefined;
+  }
+
+  /** Judges a control and clicks it like a user: a hidden checkbox is operated through its label. */
+  click(loc: Locator, options: { timeout?: number; judge?: boolean; twice?: boolean } = {}): Promise<void> {
+    const { twice, ...rest } = options;
+    return this.use(
+      loc,
+      async (h) => {
+        const target = await this.#target(h);
+        const timeout = rest.timeout ?? 5000;
+        if (twice) await target.dblclick({ timeout });
+        else await target.click({ timeout });
+      },
+      { ...rest, mouse: true },
+    );
   }
 
   /** Repeats recorded steps, returning the first one that no longer works. */
@@ -400,14 +805,16 @@ export class Probe {
           // Other controls of this name can still be on their way.
           if (target && (await target.locator.count()) !== 1) target = await this.find(s.locators ?? [], s.frame, s.name ?? '');
           if (!target) return s;
-          this.guarded = s.guarded ?? false;
-          if (s.action === 'fill') await target.locator.fill(s.value ?? '');
-          else if (s.action === 'press') await target.locator.press(s.value ?? 'Enter');
-          else if (s.action === 'select') await target.locator.selectOption(s.value ?? '');
-          else if (s.action === 'check') {
-            if (!(await target.locator.isChecked())) await this.click(target.locator);
+          if (s.guarded) this.hold();
+          const { locator } = target;
+          if (s.action === 'fill') await this.use(locator, (h) => h.fill(s.value ?? ''), { state: 'editable' });
+          else if (s.action === 'press') await this.use(locator, (h) => h.press(s.value ?? 'Enter'));
+          else if (s.action === 'select') await this.use(locator, (h) => h.selectOption({ value: s.value ?? '' }));
+          else if (s.action === 'check' || s.action === 'uncheck') {
+            // Taking a tick away never adds a risk.
+            if ((await locator.isChecked()) !== (s.action === 'check')) await this.click(locator, { judge: s.action === 'check' });
           } else
-            await this.click(target.locator).catch(async (err) => {
+            await this.click(locator).catch(async (err) => {
               const again = /strict mode violation/.test(String(err))
                 ? await this.find(s.locators ?? [], s.frame, s.name ?? '')
                 : undefined;
@@ -418,14 +825,24 @@ export class Probe {
         }
       } catch {
         return s;
-      } finally {
-        this.guarded = false;
       }
     }
     return undefined;
   }
 
+  /** Leaves the page with the guard up before its window is closed, for the reason given at {@link Probe.#shut}. */
   async close(): Promise<void> {
-    await this.context.close().catch(() => {});
+    const before = this.allBlocked.length;
+    this.hold();
+    const leave = async () => {
+      await this.#closeOthers();
+      // An empty page of the same origin, answered by the route. It can say what the page before it wanted to send.
+      await this.page.goto(this.origin + PRELUDE_PATH);
+      if (this.config.browser !== 'chromium') await new Promise((r) => setTimeout(r, LAST_WORDS));
+    };
+    // A page that hangs cannot be left, but it can be cut off.
+    await within(5000, 'The page', leave()).catch(() => within(2000, 'The browser', this.context.setOffline(true)).catch(() => {}));
+    if (this.allBlocked.slice(before).some((b) => b.risk !== 'external')) this.notes.add(CLOSE_NOTE);
+    return closeSoon(this.context);
   }
 }

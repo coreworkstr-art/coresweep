@@ -100,9 +100,9 @@ export const NOT_REPEATED = 'could not repeat step';
 const isGap = (e: LedgerEntry): boolean =>
   e.status === 'unreachable' && [NOT_OPERATED, NOT_REPEATED].some((reason) => e.reason.startsWith(reason));
 
-/** `walled`: something kept the sweep out of the app, such as a sign-in page. */
-export function completenessOf(entries: LedgerEntry[], walled = false): Report['completeness'] {
-  if (entries.length === 0 || walled) return 'incomplete';
+/** `cut`: a sign-in page kept the sweep out of the app, or known screens or scenarios were left out. */
+export function completenessOf(entries: LedgerEntry[], cut = false): Report['completeness'] {
+  if (entries.length === 0 || cut) return 'incomplete';
   const open = entries.filter((e) => e.status === 'pending' || e.status === 'skipped' || isGap(e));
   if (open.length === 0) return 'complete';
   return open.every((e) => e.status === 'skipped' && e.reason.startsWith(SAMPLED)) ? 'sampled' : 'incomplete';
@@ -113,10 +113,10 @@ export function verdictOf(
   findings: Finding[],
   scenarios: ScenarioResult[],
   failOn: Severity,
-  walled = false,
+  cut = false,
 ): Report['verdict'] {
   if (findings.some((f) => atLeast(f.severity, failOn)) || scenarios.some((s) => s.status === 'failed')) return 'fail';
-  return completenessOf(entries, walled) === 'incomplete' ? 'incomplete' : 'pass';
+  return completenessOf(entries, cut) === 'incomplete' ? 'incomplete' : 'pass';
 }
 
 /**
@@ -124,12 +124,15 @@ export function verdictOf(
  * changes the head. The owner of the machine can recompute a whole chain, so
  * the head only becomes strong evidence once CI signs it.
  */
-export function chainOf(report: Pick<Report, 'target' | 'startedAt' | 'verdict' | 'entries' | 'findings' | 'scenarios'>): string {
+export function chainOf(
+  report: Pick<Report, 'target' | 'startedAt' | 'verdict' | 'entries' | 'findings' | 'scenarios'> & { gaps?: string[] },
+): string {
   let head = sha256(JSON.stringify([report.target, report.startedAt, report.verdict]));
   for (const [kind, list] of [
     ['entry', report.entries],
     ['finding', report.findings],
     ['scenario', report.scenarios],
+    ['gap', report.gaps ?? []],
   ] as const) {
     for (const item of list) head = sha256(`${head}\n${kind}\n${canonical(item)}`);
   }

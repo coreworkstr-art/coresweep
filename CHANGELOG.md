@@ -13,7 +13,9 @@ First release.
 - An app that starts with a sign-in is reported as incomplete until a test session is configured
 - YAML scenarios with self-healing targets and export to Playwright Test
 - Safety policy for controls and requests, with word lists for more than 25 languages
-- A project configuration that loosens the policy needs a person's approval (`coresweep approve`)
+- A project configuration that loosens the policy needs a person's approval (`coresweep approve`). The approval is for one app.
+- Requests of web workers are judged like those of the page. What a page sends while it is being left is judged in Firefox and WebKit, and not sent in Chromium. When CoreSweep closes a page of its own, the page can write nothing any more in any browser.
+- Screens and scenarios that were not tested are listed in the report, and the run is incomplete
 - Every dependency, the runner image and Appium are fixed by hash, and changed installations refuse to start
 - Container sandbox without internet access
 - MCP server, agent skill and Claude Code plugin

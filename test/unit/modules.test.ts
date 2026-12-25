@@ -79,6 +79,7 @@ const evilReport = (): Report =>
     ],
     scenarios: [{ name: EVIL, file: 'x.yaml', status: 'failed', durationMs: 1, error: EVIL, healed: [EVIL], evidence: [] }],
     blockedRequests: [],
+    gaps: [],
     notes: [EVIL],
     chain: 'c'.repeat(64),
   }) as unknown as Report;

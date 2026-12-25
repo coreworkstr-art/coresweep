@@ -20,7 +20,8 @@ export function routeKey(raw: string): string {
       .map((s) => (VOLATILE_SEGMENT.test(s) ? ':id' : s))
       .join('/');
   const path = generalise(u.pathname).replace(/(.)\/+$/, '$1');
-  const keys = [...new Set(u.searchParams.keys())].sort();
+  // Decoded, a name could contain line breaks and forge lines in a log.
+  const keys = [...new Set(u.searchParams.keys())].sort().map(encodeURIComponent);
   const hash = /^#!?\//.test(u.hash) ? generalise(u.hash.split('?')[0] ?? '') : '';
   return path + (keys.length ? `?${keys.join('&')}` : '') + hash;
 }

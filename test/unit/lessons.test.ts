@@ -138,8 +138,8 @@ describe('typing on a device', () => {
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
     try {
       const { port } = server.address() as AddressInfo;
-      const cfg = configSchema.parse({ mobile: { platform, app: 'app.apk', server: `http://127.0.0.1:${port}` } }).mobile;
-      const device = await Device.open(cfg as NonNullable<typeof cfg>);
+      const cfg = configSchema.parse({ mobile: { platform, app: 'app.apk' } }).mobile;
+      const device = await Device.open(cfg as NonNullable<typeof cfg>, `http://127.0.0.1:${port}`);
       await device.type('f', 'x');
       expect(calls).toEqual(wanted);
     } finally {
@@ -158,6 +158,7 @@ describe('text in a field when the device is turned', () => {
     const device = {
       platform: 'android',
       appId: 'my.app',
+      foreground: async () => 'my.app',
       density: 1,
       size: { width: 400, height: 800 },
       crashes: async () => [],

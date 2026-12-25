@@ -92,7 +92,7 @@ describe('a project cannot loosen its own policy', () => {
   it('hands the approval to the container, and only when there is something to approve', () => {
     const args = (c: object) => plan('id', 'r', 'a', '/p', configSchema.parse(c), { port: 1, allowHosts: [] }).runner.join(' ');
     const c = { policy: { allow: ['delete'] } };
-    expect(args(c)).toContain(`CORESWEEP_APPROVED_POLICY=${policyHash(configSchema.parse(c))}`);
+    expect(args(c)).toContain(`CORESWEEP_APPROVED_POLICY=${policyHash(configSchema.parse({ ...c, url: 'http://app-under-test:1/' }))}`);
     expect(args({})).not.toContain('CORESWEEP_APPROVED_POLICY');
   });
 });
@@ -300,7 +300,7 @@ describe('labels in many languages', () => {
   );
   it.each(['Ջնջել', 'মুছুন', 'நீக்கு', 'ሰርዝ', 'លុប'])('keeps the guard up for %s, whose script it cannot read', (name) => {
     for (const role of ['button', 'switch']) expect(verdict(name, role)).toMatchObject({ verdict: 'guarded', risk: 'unknown' });
-    expect(verdict(name, 'textbox').verdict).toBe('act');
+    expect(decide({ role: 'textbox', inputType: 'text', name, context: '', locators: [] }, policySchema.parse({})).verdict).toBe('act');
     expect(decide({ role: 'button', name, context: '', locators: [] }, policySchema.parse({ allow: ['unknown'] })).verdict).toBe('act');
   });
 });

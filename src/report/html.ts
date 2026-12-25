@@ -62,7 +62,14 @@ const HEADLINE = {
     );
     return `Failed${parts.length ? `: ${parts.join(' and ')}` : ''}`;
   },
-  incomplete: (r: Report) => `Incomplete: ${(r.counts.skipped ?? 0) + (r.counts.pending ?? 0)} controls were not tested`,
+  incomplete: (r: Report) => {
+    const n = (r.counts.skipped ?? 0) + (r.counts.pending ?? 0);
+    const parts = [
+      ...(n || !r.gaps.length ? [`${n} control${n === 1 ? ' was' : 's were'} not tested`] : []),
+      ...(r.gaps.length ? [`${r.gaps.length} screen${r.gaps.length === 1 ? ' or scenario was' : 's or scenarios were'} left out`] : []),
+    ];
+    return `Incomplete: ${parts.join(' and ')}`;
+  },
 };
 
 const finding = (r: Report, f: Finding): string => `
@@ -94,6 +101,7 @@ export function toHtml(r: Report): string {
     .join('')}</div>
 <h2>Findings</h2>${findings.length ? findings.map((f) => finding(r, f)).join('') : '<p class="meta">No problems were found.</p>'}
 ${r.scenarios.length ? `<h2>Scenarios</h2><div class="panel"><table><thead><tr><th>Result</th><th>Scenario</th><th>Detail</th></tr></thead><tbody>${r.scenarios.map((s) => `<tr class="s-${s.status === 'passed' ? 'verified' : 'failed'}"><td>${s.status}</td><td>${esc(s.name)}</td><td class="muted">${esc([s.error ?? `${(s.durationMs / 1000).toFixed(1)} s`, ...s.healed.map((h) => `Healed: ${h}`)].join('. '))}</td></tr>`).join('')}</tbody></table></div>` : ''}
+${r.gaps.length ? `<h2>Not tested</h2><ul>${r.gaps.map((g) => `<li>${esc(g)}</li>`).join('')}</ul>` : ''}
 <h2>Coverage ledger</h2><label>Filter controls <input type="search" autocomplete="off"></label> <span id="shown" class="meta" role="status"></span>
 <div class="panel"><table><thead><tr><th>Status</th><th>Screen</th><th>Role</th><th>Label</th><th>Outcome</th></tr></thead><tbody>${entries.map(row).join('')}</tbody></table></div>
 ${r.blockedRequests.length ? `<h2>Requests stopped by the safety policy</h2><div class="panel"><table><thead><tr><th>Method</th><th>Address</th><th>Reason</th></tr></thead><tbody>${r.blockedRequests.map((b) => `<tr class="s-blocked"><td>${esc(b.method)}</td><td>${esc(b.url)}</td><td class="muted">${esc(b.reason)}</td></tr>`).join('')}</tbody></table></div>` : ''}

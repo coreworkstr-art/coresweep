@@ -37,7 +37,7 @@ export const elementSchema = z.object({
 export type ElementRecord = z.infer<typeof elementSchema>;
 
 export const stepSchema = z.object({
-  action: z.enum(['goto', 'click', 'fill', 'select', 'check', 'press', 'hover', 'upload', 'back', 'swipe', 'launch']),
+  action: z.enum(['goto', 'click', 'fill', 'select', 'check', 'uncheck', 'press', 'hover', 'upload', 'back', 'swipe', 'launch']),
   locators: z.array(z.string()).optional(),
   frame: z.string().optional(),
   /** Name of the control, to recognise it again. */
@@ -104,6 +104,8 @@ export const reportSchema = z.object({
   scenarios: z.array(scenarioResultSchema),
   blockedRequests: z.array(z.object({ method: z.string(), url: z.string(), reason: z.string() })),
   notes: z.array(z.string()),
+  /** Screens and scenarios that were known, but not tested. */
+  gaps: z.array(z.string()).default([]),
   /** Head of the SHA-256 chain over entries, findings and scenarios. */
   chain: z.string(),
 });
@@ -181,11 +183,6 @@ export const configSchema = z
       .object({
         platform: z.enum(['android', 'ios']),
         app: z.string(),
-        /** Appium server. Loopback only. */
-        server: z
-          .url()
-          .refine((u) => ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(u).hostname), 'Appium must run on this machine')
-          .default('http://127.0.0.1:4723'),
         device: z.string().optional(),
         /**
          * off: the device has no connection, so nothing can leave it.

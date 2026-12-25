@@ -28,6 +28,12 @@ inputs:
 runs:
   using: composite
   steps:
+    # First, so that no later step can follow a link out of the checkout.
+    - name: Remove links from the output directory
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        if [ -L .coresweep ]; then rm -- .coresweep; elif [ -d .coresweep ]; then find .coresweep -type l -delete; fi
     - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: 24
@@ -44,6 +50,7 @@ runs:
         (cd "$TOOL_DIR" && npm audit signatures)
         node "$TOOL_DIR/node_modules/playwright/cli.js" install --with-deps $list
     - name: Test
+      id: test
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
@@ -52,30 +59,44 @@ runs:
         COMMAND: ${{ inputs.command }}
         BROWSER: ${{ inputs.browser }}
         MINUTES: ${{ inputs.minutes }}
+        DIRECTORY: ${{ inputs.working-directory }}
         CLI: ${{ runner.temp }}/coresweep/node_modules/coresweep/dist/cli.js
       run: |
         case "$COMMAND" in run|test) ;; *) echo "::error::command must be run or test"; exit 2 ;; esac
+        case "$URL" in ''|http://*|https://*) ;; *) echo "::error::url must start with http:// or https://"; exit 2 ;; esac
         if [ -n "$START" ]; then
-          bash -c "$START" > "$RUNNER_TEMP/app.log" 2>&1 &
+          env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_RUNTIME_TOKEN bash -c "$START" > "$RUNNER_TEMP/app.log" 2>&1 &
           if [ -n "$URL" ]; then
             for _ in $(seq 1 120); do curl -s -o /dev/null "$URL" && break; sleep 1; done
             curl -s -o /dev/null "$URL" || { echo "::error::The app did not answer"; tail -n 50 "$RUNNER_TEMP/app.log"; exit 2; }
           fi
         fi
+        # The checkout can contain reports already. Only the directories that this run names are its results.
         code=0
-        node "$CLI" "$COMMAND" ${URL:+"$URL"} --browser "$BROWSER" --minutes "$MINUTES" || code=$?
-        for f in .coresweep/*/report.md; do [ -f "$f" ] && cat "$f" >> "$GITHUB_STEP_SUMMARY"; done
+        runs="$(mktemp "$RUNNER_TEMP/coresweep-runs.XXXXXX")"
+        CORESWEEP_RUN_LIST="$runs" node "$CLI" "$COMMAND" ${URL:+"$URL"} --browser "$BROWSER" --minutes "$MINUTES" || code=$?
+        dirs=()
+        while IFS= read -r d; do
+          case "$d" in ''|/*|*..*|*[!A-Za-z0-9._/\ -]*) echo "::warning::A report directory with an unusual name is not published"; continue ;; esac
+          if [ -f "$d/report.md" ] && [ ! -L "$d/report.md" ]; then dirs+=("$d"); cat "$d/report.md" >> "$GITHUB_STEP_SUMMARY"; fi
+        done < "$runs"
+        if [ "${#dirs[@]}" -gt 0 ]; then
+          {
+            echo 'directories<<END_OF_DIRECTORIES'; for d in "${dirs[@]}"; do echo "$DIRECTORY/$d/"; done; echo END_OF_DIRECTORIES
+            echo 'reports<<END_OF_REPORTS'; for d in "${dirs[@]}"; do echo "$DIRECTORY/$d/report.json"; done; echo END_OF_REPORTS
+          } >> "$GITHUB_OUTPUT"
+        fi
         exit "$code"
     - name: Sign the reports
-      if: always() && inputs.attest == 'true'
+      if: always() && inputs.attest == 'true' && steps.test.outputs.reports != ''
       uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
       with:
-        subject-path: ${{ inputs.working-directory }}/.coresweep/*/report.json
+        subject-path: ${{ steps.test.outputs.reports }}
     - name: Upload the report
-      if: always()
+      if: always() && steps.test.outputs.directories != ''
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: coresweep-${{ inputs.browser }}-${{ github.job }}
-        path: ${{ inputs.working-directory }}/.coresweep/
+        path: ${{ steps.test.outputs.directories }}
         include-hidden-files: true
         if-no-files-found: ignore

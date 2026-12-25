@@ -50,6 +50,11 @@ export function toMarkdown(r: Report): string {
     }
     lines.push('');
   }
+  if (r.gaps.length) {
+    lines.push('### Not tested', '', ...r.gaps.slice(0, 20).map((g) => `- ${md(g)}`));
+    if (r.gaps.length > 20) lines.push(`- ${r.gaps.length - 20} more in the full report`);
+    lines.push('');
+  }
   if (r.notes.length) lines.push('### Notes', '', ...r.notes.map((n) => `- ${md(n)}`), '');
   lines.push(`Evidence chain: \`${r.chain}\``, '');
   return lines.join('\n');
@@ -86,6 +91,10 @@ export function toJunit(r: Report): string {
     cases.push(
       `<testcase classname="scenarios" name="${esc(s.name)}" time="${(s.durationMs / 1000).toFixed(3)}"${s.error ? `><failure message="${esc(s.error)}"/></testcase>` : '/>'}`,
     );
+  }
+  for (const g of r.gaps) {
+    skipped += 1;
+    cases.push(`<testcase classname="gaps" name="${esc(g)}"><skipped message="${esc(g)}"/></testcase>`);
   }
   return `<?xml version="1.0" encoding="UTF-8"?>\n<testsuites><testsuite name="CoreSweep" tests="${cases.length}" failures="${failures}" skipped="${skipped}" time="${(r.durationMs / 1000).toFixed(3)}" timestamp="${esc(r.startedAt)}">\n${cases.join('\n')}\n</testsuite></testsuites>\n`;
 }

@@ -1,9 +1,9 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Browser, Page } from 'playwright';
+import type { Browser, Locator, Page } from 'playwright';
 import { elementId, groupKey, routeKey, sha256, squash } from '../core/identity.js';
 import { type Ledger, NOT_OPERATED, NOT_REPEATED, SAMPLED } from '../core/ledger.js';
-import { decide, riskOfText } from '../core/policy.js';
+import { barredChoice, barredText, decide, strictest } from '../core/policy.js';
 import type { Config, ElementRecord, Finding, LedgerEntry, Risk, Status, Step } from '../core/schema.js';
 import { headerChecks, type Raise, screenChecks, universal } from './checks.js';
 import {
@@ -18,7 +18,7 @@ import {
   type RawElement,
   type RawField,
 } from './inpage.js';
-import { type Blocked, FRAME_SEP, Probe } from './session.js';
+import { AwayError, type Blocked, FRAME_SEP, LateError, masksOf, Probe, RefusedError, within } from './session.js';
 import { type FormCase, formCases, invalidValue, PROBE_ATTR, validValue } from './values.js';
 
 type RawFinding = Omit<Finding, 'id' | 'occurrences'>;
@@ -39,11 +39,22 @@ export interface Discovered {
 
 /** A form that sends data is not repeated for more than this many controls behind it. */
 const BEHIND_SENDING = 5;
-const YES_NO = [() => true, () => false] as const;
+/** Whether something worked. A refusal of the policy is no failure and goes on. */
+const worked = (p: Promise<unknown>): Promise<boolean> =>
+  p.then(
+    () => true,
+    (e: unknown) => {
+      if (e instanceof RefusedError) throw e;
+      return false;
+    },
+  );
 const MAX_STAGES = 12;
 /** How far from a button its fields may be. */
 const NEAR = 4;
 const ANYWHERE = 100;
+/** The most time for one screen or one control, and what is left of it when the budget is used up. */
+const JOB_MS = 240_000;
+const LAST_MS = 15_000;
 
 interface Outcome {
   status: Exclude<Status, 'pending'>;
@@ -76,12 +87,31 @@ interface Visit {
   findings: RawFinding[];
   notes: string[];
   blocked: Blocked[];
+  /** The visit ended before everything on the screen was listed. */
+  cut?: string;
+  /** The screen could not be opened. */
+  shut?: string;
+  /** Errors may come from the app or from a request that was stopped. */
+  unsure?: boolean;
+}
+
+/** What a form or a group of fields needs before a button in it may be used. */
+interface Calm {
+  steps: Step[];
+  /** The fields without the choices that the policy does not permit. */
+  fields: RawField[];
+  /** Such a choice is made already and cannot be taken back. */
+  stays?: Risk;
+  /** The form asks for such a choice. */
+  needs?: Risk;
 }
 
 export interface ExploreResult {
   screens: string[];
   blocked: Blocked[];
   notes: string[];
+  /** Screens that were found but not tested, with the reason. */
+  gaps: string[];
   /** The sweep did not get past the entrance of the app. */
   walled: boolean;
 }
@@ -120,7 +150,7 @@ export function toRecords(raw: RawElement[], screen: string, frame: string, know
 export async function inventory(page: Page, origin: string, allowOrigins: string[] = []): Promise<Discovered[]> {
   const screen = routeKey(page.url());
   const known = new Map<string, number>();
-  const out = toRecords(await page.evaluate(collect), screen, '', known);
+  const out = toRecords(await page.evaluate(collect as () => RawElement[]), screen, '', known);
   const trusted = new Set([origin, ...allowOrigins.map((o) => new URL(o).origin)]);
   for (const f of page.frames()) {
     if (f === page.mainFrame()) continue;
@@ -147,7 +177,7 @@ export async function inventory(page: Page, origin: string, allowOrigins: string
     const url = f.url();
     const inherits = url === 'about:blank' || url === 'about:srcdoc' || url === '';
     if (inherits || trusted.has(new URL(url).origin)) {
-      const raw = await f.evaluate(collect).catch(() => []);
+      const raw = await f.evaluate(collect as () => RawElement[]).catch(() => []);
       out.push(...toRecords(raw, screen, path, known));
     } else {
       const host = new URL(url).host;
@@ -166,6 +196,7 @@ export async function inventory(page: Page, origin: string, allowOrigins: string
               disabled: false,
               mouseOnly: false,
               submits: '',
+              shown: '',
             },
           ],
           screen,
@@ -220,6 +251,12 @@ export class Explorer {
   readonly #behind = new Map<string, string>();
   readonly #behindUse = new Map<string, number>();
   readonly #dialogs = new Set<string>();
+  /** Screens that were found but not tested yet, with the reason if there is one. */
+  readonly #unvisited = new Map<string, string>();
+  /** Notes of pages, which arrive in any order. */
+  readonly #hints = new Set<string>();
+  /** Screens with errors that nobody can attribute. */
+  readonly #unsure = new Set<string>();
   /** Screens with an overlay that could not be closed. */
   readonly #stuck = new Map<string, string>();
 
@@ -259,8 +296,37 @@ export class Explorer {
     }
     const why = this.#over;
     for (const e of this.ledger.pending()) this.ledger.close(e.element.id, 'skipped', why ?? 'not reached');
-    for (const r of this.#queue) this.#notes.add(`Screen not visited: ${routeKey(r)} (${why ?? 'budget'})`);
-    return { screens: this.#screens, blocked: this.#blocked, notes: [...this.#notes], walled: this.#walled };
+    return {
+      screens: this.#screens,
+      blocked: this.#blocked,
+      notes: [...this.#notes, ...[...this.#hints].sort()],
+      gaps: [
+        ...[...this.#unvisited].map(([screen, reason]) => `Screen not tested: ${screen} (${reason || (why ?? 'not reached')})`),
+        ...[...this.#unsure].map((s) => `Errors on ${s} could not be judged, because CoreSweep had stopped a request of the page before`),
+      ],
+      walled: this.#walled,
+    };
+  }
+
+  /** Runs work on pages of its own, which are closed when the time for it is over. */
+  async #job<T>(run: (open: () => Promise<Probe>) => Promise<T>): Promise<T> {
+    const mine: Probe[] = [];
+    let over = false;
+    const open = async () => {
+      if (over) throw new LateError('The time for this step is over');
+      const probe = await Probe.open(this.browser, this.origin, this.config);
+      mine.push(probe);
+      if (over) await probe.close();
+      return probe;
+    };
+    const left = this.#deadline - Date.now() + LAST_MS;
+    try {
+      return await within(Math.max(1000, Math.min(JOB_MS, left)), 'The page', run(open), this.signal);
+    } finally {
+      over = true;
+      await Promise.all(mine.map((p) => p.close()));
+      for (const p of mine) for (const n of p.notes) this.#hints.add(n);
+    }
   }
 
   /**
@@ -272,7 +338,13 @@ export class Explorer {
       const routes = this.#queue.splice(0);
       if (routes.length) {
         const first = this.#screens.length === 0;
-        for (const v of await this.#parallel(routes, (r, i) => this.#visit(r, first && i === 0))) if (v) this.#mergeVisit(v);
+        for (const v of await this.#parallel(routes, (r, i) => this.#visit(r, first && i === 0))) {
+          if (!v) continue;
+          const missed = v.cut ?? v.shut;
+          if (missed) this.#unvisited.set(v.wanted, squash(missed));
+          else for (const s of [v.wanted, ...(v.landed ? [routeKey(v.landed)] : [])]) this.#unvisited.delete(s);
+          this.#mergeVisit(v);
+        }
         continue;
       }
       const wave = this.#nextWave();
@@ -318,9 +390,10 @@ export class Explorer {
       return;
     }
     if (this.#routes.size >= this.config.budget.maxScreens) {
-      this.#notes.add(`Screen not visited: ${key} (limit of ${this.config.budget.maxScreens} screens)`);
+      this.#unvisited.set(key, `limit of ${this.config.budget.maxScreens} screens`);
       return;
     }
+    this.#unvisited.set(key, '');
     this.#routes.set(key, url);
     this.#queue.push(url);
   }
@@ -455,7 +528,7 @@ export class Explorer {
           .screenshot({
             path: join(this.#shots, name),
             animations: 'disabled',
-            mask: [probe.page.locator('input,textarea,[data-sensitive]')],
+            mask: masksOf(probe.page),
           })
           .then(
             () => true,
@@ -472,7 +545,31 @@ export class Explorer {
     const wanted = routeKey(url);
     const v: Visit = { url, wanted, groups: [], signIn: false, findings: [], notes: [], blocked: [] };
     const goto: Step = { action: 'goto', value: this.#relative(url), label: `Open ${this.#relative(url)}` };
-    const probe = await Probe.open(this.browser, this.origin, this.config);
+    try {
+      await this.#job(async (open) => this.#look(await open(), v, goto, first));
+    } catch (e) {
+      const detail = squash(e instanceof Error ? e.message : String(e), 500);
+      if (this.#over || e instanceof LateError) {
+        v.cut = this.#over ?? detail;
+        if (this.#over) return structuredClone(v);
+      }
+      v.findings.push({
+        rule: 'page-unavailable',
+        severity: 'high',
+        title: v.cut ? `${wanted} stopped responding` : `${wanted} could not be opened`,
+        detail,
+        screen: wanted,
+        steps: [goto],
+        evidence: [],
+      });
+      if (!v.cut) v.shut = `could not be opened: ${detail}`;
+    }
+    // After a timeout the work may still be going on for a moment.
+    return structuredClone(v);
+  }
+
+  async #look(probe: Probe, v: Visit, goto: Step, first: boolean): Promise<void> {
+    const { url, wanted } = v;
     try {
       let headers: Record<string, string> = {};
       probe.page.on('response', (r) => {
@@ -480,15 +577,12 @@ export class Explorer {
       });
       const status = await probe.goto(url);
       const landed = probe.page.url();
-      if (new URL(landed).origin !== this.origin) {
-        v.notes.push(`Screen skipped: ${wanted} redirects to ${new URL(landed).origin}`);
-        return v;
-      }
       v.landed = landed;
       const screen = routeKey(landed);
       const path = [goto];
       const raise = this.#raiser(v.findings, probe, screen, path);
       await universal(probe.seen, this.origin, raise);
+      if (v.findings.some((f) => f.rule === 'error-after-block')) v.unsure = true;
       const refused = status >= 400 && status !== 404 && status < 500;
       if (refused)
         await raise({
@@ -504,26 +598,13 @@ export class Explorer {
       // What a browser shows for a refused page is not the work of the app.
       if (!refused) await screenChecks(probe, this.config, landed, screen, raise, (n) => v.notes.push(n));
     } catch (e) {
-      const detail = squash(String(e), 500);
-      if (!v.landed && (probe.seen.downloads || /Download is starting/.test(detail))) {
+      if (!v.landed && e instanceof AwayError) v.notes.push(`Screen skipped: ${wanted} redirects to ${e.landed}`);
+      else if (!v.landed && (probe.seen.downloads || /Download is starting/.test(String(e))))
         v.notes.push(`${wanted} is a file download. The file was not saved.`);
-        return v;
-      }
-      v.notes.push(`Screen could not be opened: ${wanted} (${detail.slice(0, 200)})`);
-      v.findings.push({
-        rule: 'page-unavailable',
-        severity: 'high',
-        title: `${wanted} could not be opened`,
-        detail,
-        screen: wanted,
-        steps: [goto],
-        evidence: [],
-      });
+      else throw e;
     } finally {
       v.blocked = probe.allBlocked;
-      await probe.close();
     }
-    return v;
   }
 
   /**
@@ -537,6 +618,7 @@ export class Explorer {
     const address = page.url();
     let cover = await look();
     let items = await list();
+    const gone = new Set<string>();
     for (let i = 0; cover && i < 4; i += 1) {
       const close = cover.dismiss ? items.find((d) => d.hit)?.element : undefined;
       const ways: Step[] = [{ action: 'press', value: 'Escape', label: `Close "${squash(cover.label, 60)}" with Escape` }];
@@ -563,10 +645,22 @@ export class Explorer {
         if (cover.covered) v.stuck = squash(cover.label, 60);
         break;
       }
+      const before = [...path];
+      path.push(closed);
+      gone.add(cover.label);
+      if (probe.held) {
+        // Nobody knows what the button did, so writes stay blocked on this page.
+        // If no overlay comes back, a new page needs no such care.
+        await probe.goto(address);
+        next = await look();
+        if (next && gone.has(next.label)) {
+          await probe.replay(path.slice(1));
+          next = await look();
+        } else path.push({ action: 'goto', value: this.#relative(address), label: 'Open the page again' });
+      }
       const now = await list();
       const left = new Set(now.map((d) => d.element.id));
-      v.groups.push({ items: items.filter((d) => !left.has(d.element.id)), path: [...path] });
-      path.push(closed);
+      v.groups.push({ items: items.filter((d) => !left.has(d.element.id)), path: before });
       items = now;
       cover = next;
     }
@@ -611,6 +705,7 @@ export class Explorer {
       this.#screens.push(screen);
       this.log(`screen      ${screen}`);
       if (v.signIn) this.#signIns.add(screen);
+      if (v.unsure) this.#unsure.add(screen);
       if (v.stuck) {
         this.#walled = true;
         this.#stuck.set(screen, v.stuck);
@@ -648,7 +743,11 @@ export class Explorer {
     return u.pathname + u.search + u.hash;
   }
 
-  async #exercise(entry: LedgerEntry): Promise<Outcome> {
+  #exercise(entry: LedgerEntry): Promise<Outcome> {
+    return this.#job((open) => this.#operate(entry, open));
+  }
+
+  async #operate(entry: LedgerEntry, open: () => Promise<Probe>): Promise<Outcome> {
     const e = entry.element;
     const meta = this.#meta.get(e.id);
     const decision = decide(e, this.config.policy);
@@ -656,7 +755,7 @@ export class Explorer {
     if (decision.risk) out.risk = decision.risk;
     if (decision.verdict === 'block') return { ...out, status: 'blocked', reason: decision.reason };
 
-    const probe = await Probe.open(this.browser, this.origin, this.config);
+    const probe = await open();
     const steps = [...entry.path, this.#stepFor(e)];
     const raise = this.#raiser(out.findings, probe, e.screen, steps, e.id);
     try {
@@ -671,7 +770,7 @@ export class Explorer {
         };
       }
       probe.reset();
-      probe.guarded = decision.verdict === 'guarded';
+      if (decision.verdict === 'guarded') probe.hold();
       let faulty = false;
       const stage = meta?.stage ?? 1;
       if (!meta?.submits && (e.disabled || stage > 1)) {
@@ -681,9 +780,18 @@ export class Explorer {
         out.steps = [...before, this.#stepFor(e)];
         steps.splice(entry.path.length, steps.length, ...out.steps);
         probe.reset();
-        probe.guarded = decision.verdict === 'guarded';
       }
-      if (meta?.submits && decision.verdict === 'act') faulty = await this.#submitForm(probe, entry, meta.submits, raise, out);
+      // The control can have another label by now. It is judged again right before its use.
+      const allowed = await probe.permit(target.locator).catch(async (err) => {
+        // Another control of this name has come up since.
+        const again = /strict mode violation/.test(String(err)) ? await probe.find(e.locators, e.frame, e.name) : undefined;
+        if (!again) throw err;
+        target.locator = again.locator;
+        return probe.permit(again.locator);
+      });
+      const now = strictest(decision, allowed);
+      if (now.risk) out.risk = now.risk;
+      if (meta?.submits && now.verdict === 'act') faulty = await this.#submitForm(probe, open, entry, meta.submits, raise, out);
       else if (this.#isField(e)) faulty = await this.#useField(probe, entry, target.locator, raise, out, steps);
       else faulty = await this.#press(probe, entry, target.locator, raise, out);
       faulty = (await universal(probe.seen, this.origin, raise)) || faulty;
@@ -691,28 +799,28 @@ export class Explorer {
       out.blocked = probe.allBlocked;
       const stopped = probe.seen.blocked.find((b) => b.risk !== 'external') ?? probe.seen.blocked[0];
       if (faulty) out.status = 'failed';
-      else if (stopped) {
+      else if (out.status !== 'exercised') return out;
+      else if (probe.seen.withheld && !stopped) {
+        out.status = 'blocked';
+        out.risk = 'unknown';
+        out.reason = 'operated, but it needs a feature that CoreSweep withholds. See the notes of this run';
+      } else if (stopped) {
         out.status = 'blocked';
         out.risk = stopped.risk;
         out.reason = `operated, then ${stopped.method} ${routeKeySafe(stopped.url)} was aborted: ${stopped.reason}`;
       }
       return out;
-    } finally {
-      await probe.close();
+    } catch (err) {
+      if (!(err instanceof RefusedError)) throw err;
+      const { reason, risk } = err.decision;
+      return { ...out, status: 'blocked', reason, ...(risk ? { risk } : {}), blocked: probe.allBlocked };
     }
   }
 
   #isField = (e: ElementRecord): boolean =>
     ['textbox', 'searchbox', 'combobox', 'listbox', 'spinbutton', 'slider', 'checkbox', 'radio', 'switch', 'file'].includes(e.role);
 
-  async #useField(
-    probe: Probe,
-    entry: LedgerEntry,
-    loc: import('playwright').Locator,
-    raise: Raise,
-    out: Outcome,
-    steps: Step[],
-  ): Promise<boolean> {
+  async #useField(probe: Probe, entry: LedgerEntry, loc: Locator, raise: Raise, out: Outcome, steps: Step[]): Promise<boolean> {
     const e = entry.element;
     const lost = async (what: string) => {
       await raise({ rule: 'input-ignored', severity: 'high', title: `${describe(e)} does not keep its value`, detail: what, shot: true });
@@ -740,7 +848,15 @@ export class Explorer {
     const tag = await loc.evaluate((n) => ({
       tag: n.tagName,
       readOnly: (n as HTMLInputElement).readOnly === true,
-      options: n instanceof HTMLSelectElement ? [...n.options].filter((o) => !o.disabled).map((o) => o.value) : [],
+      choices:
+        n instanceof HTMLSelectElement
+          ? [...n.options]
+              .filter((o) => !o.disabled)
+              .map((o) => ({
+                value: o.value,
+                label: `${o.parentElement instanceof HTMLOptGroupElement ? o.parentElement.label : ''} ${o.label} ${o.value}`,
+              }))
+          : [],
       min: n.getAttribute('min') ?? '',
       max: n.getAttribute('max') ?? '',
       maxLength: (n as HTMLInputElement).maxLength ?? -1,
@@ -751,7 +867,13 @@ export class Explorer {
       lone:
         n instanceof HTMLInputElement &&
         /^(?:text|search|email|url|tel)$/.test(n.type) &&
-        ![...(n.form?.elements ?? [])].some((x) => /^(?:submit|image)$/.test((x as HTMLButtonElement).type)),
+        // Image buttons are missing in form.elements.
+        !(
+          n.form &&
+          [...(n.getRootNode() as Document | ShadowRoot).querySelectorAll<HTMLButtonElement | HTMLInputElement>('button,input')].some(
+            (x) => x.form === n.form && /^(?:submit|image)$/.test(x.type),
+          )
+        ),
     }));
     if (tag.readOnly) {
       out.effects.push('read only');
@@ -759,10 +881,13 @@ export class Explorer {
     }
     if (tag.tag === 'SELECT') {
       const handle = await loc.elementHandle();
-      for (const o of tag.options.slice(0, 20)) {
+      const options = tag.choices.filter((c) => !barredChoice(c.label, this.config.policy)).map((c) => c.value);
+      const refused = tag.choices.length - options.length;
+      if (refused) out.effects.push(`${refused} option(s) left out by the safety policy`);
+      for (const o of options.slice(0, 20)) {
         if (!handle) break;
         out.steps = [{ ...this.#stepFor(e), action: 'select', value: o, label: `Choose "${o}" in ${describe(e)}` }];
-        await handle.selectOption(o);
+        await handle.selectOption({ value: o });
         // A language menu can translate its own label or replace itself.
         // An app that saves first shows the old value for a moment.
         const read = () => handle.evaluate((n) => (n.isConnected ? (n as HTMLSelectElement).value : null)).catch(() => null);
@@ -778,9 +903,9 @@ export class Explorer {
         if (now !== o) return lost(`Option "${o}" could not be selected.`);
       }
       await probe.settle();
-      out.effects.push(`${Math.min(tag.options.length, 20)} options selected`);
+      out.effects.push(`${Math.min(options.length, 20)} options selected`);
     } else if (tag.tag === 'INPUT' || tag.tag === 'TEXTAREA') {
-      const hint = { ...tag, type: e.inputType ?? 'text', label: e.name };
+      const hint = { ...tag, options: [], type: e.inputType ?? 'text', label: e.name };
       const value = validValue(hint);
       const shown = () => loc.evaluate((n, v) => (n.ownerDocument.body?.innerText ?? '').includes(v), value).catch(() => false);
       const already = await shown();
@@ -818,16 +943,15 @@ export class Explorer {
   async #pressEnter(
     probe: Probe,
     entry: LedgerEntry,
-    loc: import('playwright').Locator,
+    loc: Locator,
     value: string,
     taken: boolean,
     out: Outcome,
     steps: Step[],
   ): Promise<boolean> {
     const e = entry.element;
-    const { dangerWords, allow } = this.config.policy;
-    const risk = riskOfText(e.name, dangerWords) ?? riskOfText(e.context, dangerWords);
-    if (risk && !allow.includes(risk)) {
+    const risk = barredText(e.name, this.config.policy) ?? barredText(e.context, this.config.policy);
+    if (risk) {
       out.effects.push(`Enter not pressed, the field suggests: ${risk}`);
       return false;
     }
@@ -843,12 +967,13 @@ export class Explorer {
       label: `Press Enter in ${describe(e)}`,
       ...(guarded ? { guarded } : {}),
     };
-    steps.splice(-1, 1, { ...this.#stepFor(e), value }, press);
+    const calm = await this.#soothe(probe, loc, e.frame);
+    steps.splice(-1, 1, ...calm, { ...this.#stepFor(e), value }, press);
     const m0 = await probe.mutations();
     if (!taken) {
-      probe.guarded = guarded;
+      if (guarded) probe.hold();
       await loc.fill(value);
-      await loc.press('Enter');
+      await probe.use(loc, (h) => h.press('Enter'));
       await probe.settle();
     }
     if (page.url() !== before) {
@@ -905,6 +1030,71 @@ export class Explorer {
     return this.ledger.get(id) ? undefined : { ...still, stage, element: { ...still.element, id, group } };
   }
 
+  /**
+   * Finds choices in fields that the policy does not permit, such as a list
+   * that stands on "Delete all" already, and the steps that undo them.
+   */
+  #calm(fields: RawField[], frame: string): Calm {
+    const { policy } = this.config;
+    const calm: Calm = { steps: [], fields: [] };
+    const nameOf = (f: RawField) => f.label || f.name || f.type;
+    const bad = (f: RawField) => barredChoice(f.says || nameOf(f), policy);
+    const step = (f: RawField, action: Step['action'], label: string, value?: string): Step => ({
+      action,
+      locators: [f.path],
+      frame,
+      name: f.label,
+      label,
+      ...(value === undefined ? {} : { value }),
+    });
+    const seen = new Set<string>();
+    for (const f of fields) {
+      if (f.type === 'select') {
+        const risks = f.labels.map((l) => barredChoice(l, policy));
+        const options = f.options.filter((_, i) => !risks[i]);
+        const real = options.find((o) => o !== '');
+        const chosen = barredChoice(f.chosen, policy);
+        const other = real ?? (f.required ? undefined : options[0]);
+        if (chosen && other === undefined) calm.stays ??= chosen;
+        else if (chosen) calm.steps.push(step(f, 'select', `Choose "${other}" in "${nameOf(f)}"`, other));
+        const only = risks.find((r) => r);
+        if (f.required && real === undefined && only) calm.needs ??= only;
+        calm.fields.push({ ...f, options, labels: f.labels.filter((_, i) => !risks[i]) });
+      } else if (f.type === 'radio') {
+        const key = f.group || f.path;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const group = fields.filter((x) => x.type === 'radio' && (x.group || x.path) === key);
+        const safe = group.filter((x) => !bad(x));
+        const held = group.find((x) => x.filled && bad(x));
+        const [other] = safe;
+        if (held && other) calm.steps.push(step(other, 'check', `Choose "${nameOf(other)}"`));
+        else if (held) calm.stays ??= bad(held) ?? 'unknown';
+        const only = group.map(bad).find((r) => r);
+        if (only && !other && group.some((x) => x.required)) calm.needs ??= only;
+        calm.fields.push(...safe.map((x) => (held && x === other ? { ...x, filled: true } : x)));
+      } else if (f.type === 'checkbox' && bad(f)) {
+        if (f.filled) calm.steps.push(step(f, 'uncheck', `Untick "${nameOf(f)}"`));
+        if (f.required) calm.needs ??= bad(f) ?? 'unknown';
+      } else calm.fields.push(f);
+    }
+    return calm;
+  }
+
+  /** Takes back risky choices next to a control that is about to be used. */
+  async #soothe(probe: Probe, loc: Locator, frame: string): Promise<Step[]> {
+    const part = await loc.evaluate(around, NEAR).catch(() => '');
+    if (!part) return [];
+    const fields = await probe
+      .scope(frame)
+      .locator(part)
+      .evaluate(fieldsOf)
+      .catch(() => []);
+    const { steps, stays } = this.#calm(fields, frame);
+    if (stays || (await probe.replay(steps))) probe.hold();
+    return steps;
+  }
+
   /** Steps that put valid values into empty fields. */
   #fillSteps(fields: RawField[], frame: string, boxes: boolean): Step[] {
     const chosen = new Set(fields.filter((f) => f.group && f.filled).map((f) => f.group));
@@ -918,7 +1108,7 @@ export class Explorer {
         return [{ ...base, action: 'check', label: `Choose "${what}"` }];
       }
       if (f.type === 'checkbox')
-        return (boxes || f.required) && !riskOfText(what, this.config.policy.dangerWords)
+        return (boxes || f.required) && !barredChoice(f.says || what, this.config.policy)
           ? [{ ...base, action: 'check', label: `Tick "${what}"` }]
           : [];
       const value = validValue(f);
@@ -931,13 +1121,7 @@ export class Explorer {
    * Fills the empty fields that belong to a button outside a form. Boxes such
    * as "I have saved the key" are ticked only if the button needs it.
    */
-  async #prepare(
-    probe: Probe,
-    button: import('playwright').Locator,
-    frame: string,
-    reach: number,
-    tick = false,
-  ): Promise<{ steps: Step[]; ready: boolean }> {
+  async #prepare(probe: Probe, button: Locator, frame: string, reach: number, tick = false): Promise<{ steps: Step[]; ready: boolean }> {
     const steps: Step[] = [];
     const ready = () => button.isEnabled({ timeout: 1000 }).catch(() => false);
     for (const boxes of [false, true]) {
@@ -949,28 +1133,23 @@ export class Explorer {
         .locator(part)
         .evaluate(fieldsOf)
         .catch(() => []);
-      for (const s of this.#fillSteps(fields, frame, boxes)) if (!(await probe.replay([s]))) steps.push(s);
+      const calm = this.#calm(fields, frame);
+      for (const s of [...calm.steps, ...this.#fillSteps(calm.fields, frame, boxes)]) if (!(await probe.replay([s]))) steps.push(s);
     }
     return { steps, ready: await ready() };
   }
 
   /** Whether a button that seemed to do nothing works once its fields are filled. */
-  async #retryFilled(probe: Probe, entry: LedgerEntry, loc: import('playwright').Locator, out: Outcome, pressed = false): Promise<boolean> {
+  async #retryFilled(probe: Probe, entry: LedgerEntry, loc: Locator, out: Outcome, pressed = false): Promise<boolean> {
     if (out.steps) return false;
-    const { guarded } = probe;
     const { steps } = await this.#prepare(probe, loc, entry.element.frame, NEAR);
     if (!steps.length) return false;
-    probe.guarded = guarded;
     const before = await probe.mutations();
     const url = probe.page.url();
     const sent = probe.seen.requests.length;
-    if (
-      await loc.click({ timeout: 2000 }).then(
-        () => false,
-        () => true,
-      )
-    )
-      return false;
+    // Without it the button is gone, or belongs to something else by now.
+    if (!(await loc.count().catch(() => 0))) return false;
+    if (!(await worked(probe.click(loc, { timeout: 2000 })))) return false;
     await probe.settle();
     if (probe.page.url() === url && (await probe.mutations()) === before && probe.seen.requests.length === sent) return false;
     out.effects.push('works once the fields around it are filled');
@@ -995,7 +1174,7 @@ export class Explorer {
    * Whether a silent button is the tab that is open already. Not every app says
    * so with aria-selected, but the mark moves away and comes back.
    */
-  async #isChosen(probe: Probe, entry: LedgerEntry, loc: import('playwright').Locator): Promise<boolean> {
+  async #isChosen(probe: Probe, entry: LedgerEntry, loc: Locator): Promise<boolean> {
     if (!['button', 'tab'].includes(entry.element.role)) return false;
     const mark = () => loc.evaluate(markOf, undefined, { timeout: 1000 }).catch(() => '');
     const first = await mark();
@@ -1012,20 +1191,18 @@ export class Explorer {
       return beside.length > 0 && says(own) && !beside.some((n) => says(n.mark));
     }
     if (!first) return false;
-    const { guarded } = probe;
-    probe.guarded = true;
+    probe.hold();
     try {
-      await probe.scope(entry.element.frame).locator(next.path).click({ timeout: 2000 });
+      const beside = probe.scope(entry.element.frame).locator(next.path);
+      await probe.click(beside, { timeout: 2000 });
       await probe.settle();
       const away = await mark();
       if (!away || away === first) return false;
-      await loc.click({ timeout: 2000 });
+      await probe.click(loc, { timeout: 2000 });
       await probe.settle();
       return (await mark()) === first;
     } catch {
       return false;
-    } finally {
-      probe.guarded = guarded;
     }
   }
 
@@ -1067,9 +1244,11 @@ export class Explorer {
     if (!asks) out.entered = true;
   }
 
-  async #press(probe: Probe, entry: LedgerEntry, loc: import('playwright').Locator, raise: Raise, out: Outcome): Promise<boolean> {
+  async #press(probe: Probe, entry: LedgerEntry, loc: Locator, raise: Raise, out: Outcome): Promise<boolean> {
     const e = entry.element;
     const { page } = probe;
+    const calm = await this.#soothe(probe, loc, e.frame);
+    if (calm.length) out.steps = [...calm, ...(out.steps ?? [this.#stepFor(e)])];
     const snapshot = () =>
       page
         .evaluate(() =>
@@ -1095,10 +1274,11 @@ export class Explorer {
     const beforeUrl = page.url();
     const [m0, s0] = [await probe.mutations(), await snapshot()];
     try {
-      await loc.click().catch(async (err) => {
+      await probe.click(loc).catch(async (err) => {
+        if (err instanceof RefusedError) throw err;
         // The page drew more buttons of this name since the control was found.
         const again = /strict mode violation/.test(String(err)) ? await probe.find(e.locators, e.frame, e.name) : undefined;
-        if (again) return again.locator.click();
+        if (again) return probe.click(again.locator);
         // Both sides of a flip card belong to the same link: the click arrives.
         const same = await loc
           .evaluate((n) => {
@@ -1108,7 +1288,7 @@ export class Explorer {
           })
           .catch(() => false);
         if (!same) throw err;
-        await loc.click({ force: true });
+        await probe.use(loc, (h) => h.click({ force: true }));
       });
     } catch (err) {
       const text = String(err);
@@ -1170,10 +1350,11 @@ export class Explorer {
         out.effects.push('reacted late');
       else if (await this.#opensUnderMouse(probe)) out.effects.push('opens a menu under the mouse');
     }
-    const silent = !out.effects.length && !selfLink && !seen.blocked.length && !seen.errors.length && !seen.consoleErrors.length;
+    const silent =
+      !out.effects.length && !selfLink && !seen.blocked.length && !seen.withheld && !seen.errors.length && !seen.consoleErrors.length;
     if (silent) {
       // Some lists open or edit an entry on a double click.
-      await loc.dblclick({ timeout: 1500 }).catch(() => {});
+      await worked(probe.click(loc, { timeout: 1500, twice: true }));
       await probe.settle();
       if ((await probe.mutations()) !== m1 || (await snapshot()) !== s1 || seen.requests.length)
         out.effects.push('reacts to a double click');
@@ -1230,7 +1411,7 @@ export class Explorer {
         // "Please confirm that you have read this": the box was not ticked,
         // because the button did not look as if it needed that.
         const { steps } = await this.#prepare(probe, loc, e.frame, ANYWHERE, true);
-        if (steps.length && (await loc.click({ timeout: 2000 }).then(...YES_NO))) {
+        if (steps.length && (await worked(probe.click(loc, { timeout: 2000 })))) {
           await probe.settle();
           found = await this.#freshAfter(probe, entry, secret);
           // The first press may have turned the page already, so it stays in.
@@ -1315,10 +1496,26 @@ export class Explorer {
       });
   }
 
-  async #submitForm(first: Probe, entry: LedgerEntry, formPath: string, raise: Raise, out: Outcome): Promise<boolean> {
+  /** Takes back risky choices in a form, or refuses to send it if that is not possible. */
+  async #calmForm(probe: Probe, frame: string, formPath: string): Promise<Calm> {
+    const calm = this.#calm(await probe.scope(frame).locator(formPath).evaluate(fieldsOf), frame);
+    const risk = calm.stays ?? calm.needs ?? ((await probe.replay(calm.steps)) ? 'unknown' : undefined);
+    if (risk)
+      throw new RefusedError({ verdict: 'block', risk, reason: `the form could only be sent with a choice that suggests: ${risk}` });
+    return calm;
+  }
+
+  async #submitForm(
+    first: Probe,
+    open: () => Promise<Probe>,
+    entry: LedgerEntry,
+    formPath: string,
+    raise: Raise,
+    out: Outcome,
+  ): Promise<boolean> {
     const e = entry.element;
     const locateForm = (p: Probe) => p.scope(e.frame).locator(formPath);
-    const fields = await locateForm(first).evaluate(fieldsOf);
+    const { fields } = this.#calm(await locateForm(first).evaluate(fieldsOf), e.frame);
     const cases = this.config.checks.forms ? formCases(fields) : formCases(fields).slice(0, 1);
     let faulty = false;
     const done = new Set<string>();
@@ -1326,39 +1523,44 @@ export class Explorer {
     for (const c of [...cases, ...cases]) {
       if (this.#over) break;
       if (done.has(c.name) || (c.name === 'valid' && done.size)) continue;
-      const probe = c.name === 'valid' ? first : await Probe.open(this.browser, this.origin, this.config);
+      const probe = c.name === 'valid' ? first : await open();
       try {
         if (probe !== first) {
           if (await probe.replay(entry.path)) continue;
           probe.reset();
         }
         if (!(await probe.resolve(e.locators, e.frame, e.name))) continue;
-        done.add(c.name);
         await locateForm(probe).evaluate(fieldsOf);
-        faulty =
-          (await this.#submitCase(
-            probe,
-            entry,
-            formPath,
-            c,
-            probe === first
-              ? raise
-              : this.#raiser(
-                  out.findings,
-                  probe,
-                  e.screen,
-                  [
-                    ...entry.path,
-                    { action: 'click', locators: e.locators, frame: e.frame, name: e.name, label: `Submit with ${c.name} input` },
-                  ],
-                  e.id,
-                ),
-            out,
-          )) || faulty;
+        const bad = await this.#submitCase(
+          probe,
+          entry,
+          formPath,
+          c,
+          probe === first
+            ? raise
+            : this.#raiser(
+                out.findings,
+                probe,
+                e.screen,
+                [
+                  ...entry.path,
+                  { action: 'click', locators: e.locators, frame: e.frame, name: e.name, label: `Submit with ${c.name} input` },
+                ],
+                e.id,
+              ),
+          out,
+        );
+        if (bad !== undefined) done.add(c.name);
+        faulty = bad || faulty;
         if (probe !== first) {
           faulty = (await universal(probe.seen, this.origin, this.#raiser(out.findings, probe, e.screen, entry.path, e.id))) || faulty;
           out.blocked.push(...probe.allBlocked);
-          if (probe.seen.blocked.length) first.seen.blocked.push(...probe.seen.blocked);
+          if (probe.seen.blocked.length) {
+            // What the first case has shown so far has nothing to do with it.
+            first.seen.undisturbed ??= { errors: first.seen.errors.length, consoleErrors: first.seen.consoleErrors.length };
+            first.seen.blocked.push(...probe.seen.blocked);
+          }
+          first.seen.withheld += probe.seen.withheld;
         }
       } finally {
         if (probe !== first) await probe.close();
@@ -1367,13 +1569,29 @@ export class Explorer {
     out.effects.push(`${done.size} form scenarios: ${[...done].join(', ')}`);
     const missed = cases.filter((c) => !done.has(c.name)).map((c) => c.name);
     if (missed.length) out.effects.push(`could not run: ${missed.join(', ')}`);
+    const over = this.#over;
+    if (over && missed.length) {
+      out.status = 'skipped';
+      out.reason = `${over}, before all form scenarios had run`;
+    } else if (missed.includes('valid')) {
+      out.status = 'unreachable';
+      out.reason = `${NOT_OPERATED}: the form was gone before it could be sent`;
+    }
     return faulty;
   }
 
-  async #submitCase(probe: Probe, entry: LedgerEntry, formPath: string, c: FormCase, raise: Raise, out: Outcome): Promise<boolean> {
+  /** Whether the case has shown a fault. Undefined if the button was gone once the form was filled, so that nothing was sent. */
+  async #submitCase(
+    probe: Probe,
+    entry: LedgerEntry,
+    formPath: string,
+    c: FormCase,
+    raise: Raise,
+    out: Outcome,
+  ): Promise<boolean | undefined> {
     const e = entry.element;
     const scope = probe.scope(e.frame);
-    const fields = await scope.locator(formPath).evaluate(fieldsOf);
+    const { fields, steps: calm } = await this.#calmForm(probe, e.frame, formPath);
     for (const f of fields) {
       const value = c.values.get(f.selector);
       const loc = scope.locator(f.selector);
@@ -1383,11 +1601,11 @@ export class Explorer {
         if (c.name !== 'empty' && f.required)
           await loc.setInputFiles({ name: 'coresweep.txt', mimeType: 'text/plain', buffer: Buffer.from('CoreSweep') }).catch(() => {});
       } else if (f.type === 'select') {
-        if (value) await loc.selectOption(value).catch(() => {});
+        if (value) await loc.selectOption({ value }).catch(() => {});
       } else await loc.fill(value ?? '').catch(() => {});
     }
     const target = await probe.resolve(e.locators, e.frame, e.name);
-    if (!target) return false;
+    if (!target) return undefined;
     const steps = this.#fillSteps(
       fields.map((f) => ({ ...f, filled: f.type === 'radio' ? f.filled : f.type === 'select' && f.filled && !c.values.get(f.selector) })),
       e.frame,
@@ -1403,14 +1621,22 @@ export class Explorer {
       if (c.name === 'valid') out.effects.push('the button stays disabled with valid input');
       return false;
     }
+    // Filling can bring up more fields, and the button can have another label.
+    const again = this.#calm(await scope.locator(formPath).evaluate(fieldsOf), e.frame);
+    if (again.stays ?? again.needs ?? again.steps.length) await this.#calmForm(probe, e.frame, formPath);
     probe.reset();
     const before = probe.page.url();
     if (c.name === 'double')
-      await target.locator.evaluate((b) => {
-        (b as HTMLElement).click();
-        (b as HTMLElement).click();
-      });
-    else await target.locator.click();
+      await probe.use(
+        target.locator,
+        (h) =>
+          h.evaluate((b) => {
+            (b as HTMLElement).click();
+            (b as HTMLElement).click();
+          }),
+        { mouse: true },
+      );
+    else await probe.click(target.locator);
     await probe.settle();
     const seen = probe.seen;
     if (seen.blocked.some((b) => b.risk !== 'external')) return false;
@@ -1507,7 +1733,7 @@ export class Explorer {
         // The app may continue at the same address.
         const secret = fields.some((f) => f.type === 'password');
         out.discovered = await this.#freshAfter(probe, entry, secret);
-        out.steps = [...steps, this.#stepFor(e)];
+        out.steps = [...calm, ...steps, this.#stepFor(e)];
         out.sends = writes.length > 0;
         await this.#noteEntry(probe, out);
       }

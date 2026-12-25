@@ -1,9 +1,13 @@
 import { execFile, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, writeFileSync } from 'node:fs';
+import { type AddressInfo, createServer } from 'node:net';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { ConfigError } from '../files.js';
+import { helperEnv, program } from '../programs.js';
 import type { MobileConfig } from './driver.js';
 
 const run = promisify(execFile);
@@ -13,7 +17,7 @@ const exe = (p: string): string => (WIN ? `${p}.exe` : p);
 type Platform = MobileConfig['platform'];
 /** Each platform has its own directory, because each has its own lock file. */
 export const toolsDir = (platform: Platform): string =>
-  join(process.env.CORESWEEP_HOME ?? join(homedir(), '.coresweep'), 'mobile', platform);
+  resolve(process.env.CORESWEEP_HOME ?? join(homedir(), '.coresweep'), 'mobile', platform);
 
 export function androidSdk(): string | undefined {
   const guesses = [
@@ -23,7 +27,7 @@ export function androidSdk(): string | undefined {
     join(homedir(), 'Library', 'Android', 'sdk'),
     join(homedir(), 'Android', 'Sdk'),
   ];
-  return guesses.find((g) => g && existsSync(join(g, 'platform-tools')));
+  return guesses.find((g) => g && isAbsolute(g) && existsSync(join(g, 'platform-tools')));
 }
 
 export function javaHome(): string | undefined {
@@ -35,17 +39,16 @@ export function javaHome(): string | undefined {
         ? ['/Applications/Android Studio.app/Contents/jbr/Contents/Home']
         : ['/opt/android-studio/jbr', '/usr/lib/jvm/default-java']),
   ];
-  return guesses.find((g) => g && existsSync(join(g, 'bin', exe('java'))));
+  return guesses.find((g) => g && isAbsolute(g) && existsSync(join(g, 'bin', exe('java'))));
 }
 
 const toolEnv = (platform: Platform = 'android'): NodeJS.ProcessEnv => {
   const [sdk, java] = [androidSdk(), javaHome()];
-  return {
-    ...process.env,
+  return helperEnv({
     ...(sdk ? { ANDROID_HOME: sdk, ANDROID_SDK_ROOT: sdk } : {}),
     ...(java ? { JAVA_HOME: java } : {}),
     APPIUM_HOME: toolsDir(platform),
-  };
+  });
 };
 
 /** Installs Appium into a private directory. The shipped lock file fixes the hash of every package. */
@@ -56,11 +59,16 @@ export async function setupMobile(platform: Platform, log: (l: string) => void):
     copyFileSync(fileURLToPath(new URL(`../../tools/${platform}/${f}`, import.meta.url)), join(dir, f));
   log(`Installing Appium for ${platform} into ${dir}`);
   // The iOS driver compiles parts of itself while it is installed.
-  const args = ['ci', '--no-fund', '--no-audit', ...(platform === 'android' ? ['--ignore-scripts'] : [])];
+  const args = ['ci', '--include=dev', '--no-fund', '--no-audit', ...(platform === 'android' ? ['--ignore-scripts'] : [])];
   const cli = join(process.execPath, '..', 'node_modules', 'npm', 'bin', 'npm-cli.js');
   // Calling npm through node avoids a shell on Windows.
-  if (existsSync(cli)) await run(process.execPath, [cli, ...args], { cwd: dir, maxBuffer: 1e8 });
-  else await run('npm', args, { cwd: dir, maxBuffer: 1e8 });
+  const opts = { cwd: dir, env: toolEnv(platform), maxBuffer: 1e8, windowsHide: true };
+  if (existsSync(cli)) await run(process.execPath, [cli, ...args], opts);
+  else {
+    const npm = program('npm');
+    if (!npm) throw new Error('npm was not found. It comes with Node.js.');
+    await run(npm, args, opts);
+  }
 }
 
 const appiumEntry = (platform: Platform): string | undefined => {
@@ -74,14 +82,52 @@ const up = (server: string): Promise<boolean> =>
     () => false,
   );
 
-/** Uses a running Appium server or starts a private one on loopback. */
-export async function ensureAppium(cfg: MobileConfig, log: (l: string) => void): Promise<() => Promise<void>> {
-  if (await up(cfg.server)) return async () => {};
+const freePort = (): Promise<number> =>
+  new Promise((done, reject) => {
+    const s = createServer();
+    s.once('error', reject);
+    s.listen(0, '127.0.0.1', () => {
+      const { port } = s.address() as AddressInfo;
+      s.close(() => done(port));
+    });
+  });
+
+export interface Appium {
+  server: string;
+  stop: () => Promise<void>;
+}
+
+/**
+ * Starts a private Appium server. Whoever listens on the usual port could be
+ * anybody, and scenario values are typed through this server. A person can
+ * name a running one with CORESWEEP_APPIUM_SERVER; the project cannot.
+ */
+export async function ensureAppium(cfg: Pick<MobileConfig, 'platform'>, log: (l: string) => void): Promise<Appium> {
+  const own = process.env.CORESWEEP_APPIUM_SERVER;
+  if (own) {
+    const u = URL.canParse(own) ? new URL(own) : undefined;
+    if (u?.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname))
+      throw new ConfigError('CORESWEEP_APPIUM_SERVER needs an http address on this computer');
+    const server = own.replace(/\/+$/, '');
+    if (!(await up(server))) throw new Error(`The Appium server at ${server} does not answer`);
+    return { server, stop: async () => {} };
+  }
   const entry = appiumEntry(cfg.platform);
   if (!entry) throw new Error(`Appium is not installed. Run: coresweep setup ${cfg.platform}`);
-  const { port } = new URL(cfg.server);
+  const home = toolsDir(cfg.platform);
+  // Without a named file Appium searches from the working directory upwards
+  // and runs an appium.config.js that it finds there.
+  const settings = join(home, 'coresweep-appium.json');
+  writeFileSync(settings, '{}\n');
+  const port = await freePort();
+  const host = `http://127.0.0.1:${port}`;
+  // Other users of this computer can reach the port, but not guess the path.
+  const path = `/${randomBytes(16).toString('hex')}`;
+  const server = `${host}${path}`;
   log('starting Appium');
-  const child = spawn(process.execPath, [entry, 'server', '--address', '127.0.0.1', '--port', port || '4723', '--log-level', 'error'], {
+  const args = ['--config', settings, '--address', '127.0.0.1', '--port', String(port), '--base-path', path, '--log-level', 'error'];
+  const child = spawn(process.execPath, [entry, 'server', ...args], {
+    cwd: home,
     env: toolEnv(cfg.platform),
     stdio: 'ignore',
     windowsHide: true,
@@ -91,14 +137,19 @@ export async function ensureAppium(cfg: MobileConfig, log: (l: string) => void):
     exited = true;
   });
   const end = Date.now() + 60_000;
-  while (!(await up(cfg.server))) {
+  while (!(await up(server)) || exited) {
     if (exited || Date.now() > end) {
       child.kill();
       throw new Error('Appium did not start. Run "coresweep doctor" for details.');
     }
     await new Promise((r) => setTimeout(r, 300));
   }
-  return async () => {
+  // Our server only answers on its secret path. Another program that took the port would not know that.
+  if ((await up(`${host}/${randomBytes(16).toString('hex')}`)) || exited) {
+    child.kill();
+    throw new Error('Another program answers in place of Appium. Try again.');
+  }
+  const stop = async () => {
     if (exited) return;
     child.kill();
     await new Promise<void>((r) => {
@@ -106,12 +157,14 @@ export async function ensureAppium(cfg: MobileConfig, log: (l: string) => void):
       setTimeout(r, 5000).unref();
     });
   };
+  return { server, stop };
 }
 
 export async function adb(args: string[], timeout = 30_000): Promise<string> {
   const sdk = androidSdk();
   if (!sdk) throw new Error('Android SDK not found. Install Android Studio or set ANDROID_HOME.');
-  return (await run(join(sdk, 'platform-tools', exe('adb')), args, { timeout, windowsHide: true })).stdout.trim();
+  const dir = join(sdk, 'platform-tools');
+  return (await run(join(dir, exe('adb')), args, { cwd: dir, env: toolEnv(), timeout, windowsHide: true })).stdout.trim();
 }
 
 export async function emulators(): Promise<string[]> {
@@ -132,7 +185,7 @@ export function systemImages(): string[] {
 }
 
 const AVD = 'coresweep';
-const avdHome = (): string => join(process.env.CORESWEEP_HOME ?? join(homedir(), '.coresweep'), 'avd');
+const avdHome = (): string => resolve(process.env.CORESWEEP_HOME ?? join(homedir(), '.coresweep'), 'avd');
 
 export const emulatorLog = (): string => join(avdHome(), 'emulator.log');
 
@@ -180,7 +233,7 @@ export async function startEmulator(opts: { image?: string; port?: number; windo
       'swiftshader_indirect',
       ...(opts.window ? [] : ['-no-window']),
     ],
-    { env, detached: true, stdio: ['ignore', output, output], windowsHide: true },
+    { cwd: avdHome(), env, detached: true, stdio: ['ignore', output, output], windowsHide: true },
   );
   closeSync(output);
   let exited: number | null | undefined;

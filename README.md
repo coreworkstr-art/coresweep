@@ -72,7 +72,7 @@ flowchart LR
     G --> H[Close the record]
 ```
 
-A run ends when every record is closed or the budget is used up. In the second case the verdict is `incomplete`, never `pass`. The same applies when CoreSweep itself failed to reach or operate a control.
+A run ends when every record is closed or the budget is used up. In the second case the verdict is `incomplete`, never `pass`. The same applies when CoreSweep itself failed to reach or operate a control, or when it found a screen that it did not test.
 
 | Status | Meaning |
 | --- | --- |

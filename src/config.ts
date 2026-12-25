@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { sha256 } from './core/identity.js';
 import { canonical } from './core/ledger.js';
 import { isLoopback } from './core/policy.js';
+import { line } from './core/redact.js';
 import { type Config, configSchema, hostnameSchema } from './core/schema.js';
 import { ConfigError, inside } from './files.js';
 
@@ -82,7 +83,15 @@ export function authorizeHost(host: string): string {
 const POLICIES = 'approved-policies.json';
 const APPROVED = 'CORESWEEP_APPROVED_POLICY';
 
-export class ApprovalError extends ConfigError {}
+export class ApprovalError extends ConfigError {
+  /** `settings` are words of the project, `how` are ours. */
+  constructor(
+    readonly settings: string[],
+    readonly how: string[],
+  ) {
+    super([`${CONFIG_FILE} loosens the safety policy:`, ...settings.map((l) => `  - ${l}`), ...how].join('\n'));
+  }
+}
 
 /** The settings of a project that take protection away, in words. */
 export function loosened(c: Config): string[] {
@@ -99,18 +108,36 @@ export function loosened(c: Config): string[] {
   ];
 }
 
-/** Names exactly these settings: any further loosening has another hash. */
-export const policyHash = (c: Config): string => sha256(canonical(loosened(c))).slice(0, 32);
+/** The app that the loosened settings are for. */
+export const approvedTarget = (c: Config): string[] => [
+  ...(c.url ? [`app: ${new URL(c.url).origin}`] : []),
+  ...(c.mobile ? [`mobile app: ${c.mobile.platform} ${c.mobile.app}`] : []),
+];
+
+/** Names exactly these settings for exactly this app: anything else has another hash. */
+export const policyHash = (c: Config): string => sha256(canonical([approvedTarget(c), loosened(c)])).slice(0, 32);
 
 const projectKey = (cwd: string): string => realpathSync(cwd);
+
+/** One project can have several apps, so it can have several approvals. */
+function approvals(cwd: string): { all: object; mine: string[] } {
+  const stored = readStore(POLICIES);
+  const all = stored && typeof stored === 'object' ? stored : {};
+  const mine = (all as Record<string, unknown>)[projectKey(cwd)];
+  return { all, mine: Array.isArray(mine) ? mine.filter((h) => typeof h === 'string') : [] };
+}
 
 export function isApproved(cwd: string, c: Config): boolean {
   if (!loosened(c).length) return true;
   const hash = policyHash(c);
-  if (fromEnv(APPROVED).includes(hash)) return true;
-  const stored = readStore(POLICIES);
-  return Boolean(stored && typeof stored === 'object' && (stored as Record<string, unknown>)[projectKey(cwd)] === hash);
+  return fromEnv(APPROVED).includes(hash) || approvals(cwd).mine.includes(hash);
 }
+
+const address = (c: Config): string => {
+  const origin = c.url ? new URL(c.url).origin : '';
+  // The line is meant to be copied into a shell.
+  return /^https?:\/\/[\w.:[\]-]+$/.test(origin) ? ` ${origin}` : '';
+};
 
 /**
  * The configuration file comes with the project, so a cloned repository or a
@@ -120,16 +147,15 @@ export function isApproved(cwd: string, c: Config): boolean {
 export function requireApproval(cwd: string, c: Config): void {
   if (isApproved(cwd, c)) return;
   throw new ApprovalError(
+    [...loosened(c), ...approvedTarget(c)].map((l) => line(l).slice(0, 300)),
     [
-      `${CONFIG_FILE} loosens the safety policy:`,
-      ...loosened(c).map((l) => `  - ${l}`),
-      'A person has to agree to this once. Run in a terminal: npx coresweep approve',
+      `A person has to agree to this once for this app. Run in a terminal: npx coresweep approve${address(c)}`,
       `In CI, set the variable ${APPROVED}=${policyHash(c)} outside the repository.`,
-    ].join('\n'),
+    ],
   );
 }
 
 export function approvePolicy(cwd: string, c: Config): void {
-  const stored = readStore(POLICIES);
-  writeStore(POLICIES, { ...(stored && typeof stored === 'object' ? stored : {}), [projectKey(cwd)]: policyHash(c) });
+  const { all, mine } = approvals(cwd);
+  writeStore(POLICIES, { ...all, [projectKey(cwd)]: [...new Set([...mine, policyHash(c)])].slice(-50) });
 }

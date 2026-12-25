@@ -240,11 +240,6 @@
         "app": {
           "type": "string"
         },
-        "server": {
-          "default": "http://127.0.0.1:4723",
-          "type": "string",
-          "format": "uri"
-        },
         "device": {
           "type": "string"
         },
