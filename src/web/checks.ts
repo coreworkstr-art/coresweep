@@ -165,7 +165,7 @@ export async function screenChecks(
     }
   }
   if (c.accessibility) await accessibility(probe, raise);
-  if (c.keyboard) await keyboard(page, raise);
+  if (c.keyboard) await keyboard(page, tabKey(config.browser), raise);
   if (c.responsive) await responsive(page, config, raise);
   if (c.visual) await visual(page, config, screen, raise, notes);
   if (c.offline) await offline(probe, url, raise);
@@ -194,8 +194,12 @@ async function accessibility(probe: Probe, raise: Raise): Promise<void> {
   }
 }
 
+/** Safari on macOS skips links and buttons with Tab alone. Option and Tab together reach everything. */
+export const tabKey = (browser: string, platform: string = process.platform): string =>
+  browser === 'webkit' && platform === 'darwin' ? 'Alt+Tab' : 'Tab';
+
 /** Walks the page with Tab, looking for traps and invisible focus. */
-async function keyboard(page: Page, raise: Raise): Promise<void> {
+async function keyboard(page: Page, key: string, raise: Raise): Promise<void> {
   const total = await page.evaluate(() => {
     const look = (e: Element) => {
       const s = getComputedStyle(e);
@@ -228,7 +232,7 @@ async function keyboard(page: Page, raise: Raise): Promise<void> {
   let previous = '';
   let stuck = 0;
   for (let i = 0; i < Math.min(total, 40); i += 1) {
-    await page.keyboard.press('Tab');
+    await page.keyboard.press(key);
     const f = await page.evaluate(() => {
       const w = window as unknown as { __csFocus?: { before: Map<Element, string>; box: (e: Element) => string } };
       const e = document.activeElement;

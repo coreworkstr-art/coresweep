@@ -19,6 +19,7 @@ import { plan } from '../../src/sandbox/run.js';
 import { type Fingerprint, heal } from '../../src/scenario/heal.js';
 import { expand, parseScenario } from '../../src/scenario/schema.js';
 import { VERSION } from '../../src/version.js';
+import { tabKey } from '../../src/web/checks.js';
 import { extremeValue, formCases, invalidValue, PROBE, validValue } from '../../src/web/values.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'coresweep-unit-'));
@@ -499,4 +500,15 @@ describe('project files', () => {
       added: ['dist/c.js'],
     });
   });
+});
+
+it('reaches every control with the keyboard, which takes another key in Safari on macOS', () => {
+  expect(tabKey('webkit', 'darwin')).toBe('Alt+Tab');
+  for (const [browser, platform] of [
+    ['webkit', 'linux'],
+    ['webkit', 'win32'],
+    ['chromium', 'darwin'],
+    ['firefox', 'darwin'],
+  ] as const)
+    expect(tabKey(browser, platform)).toBe('Tab');
 });

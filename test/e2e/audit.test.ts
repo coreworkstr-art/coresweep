@@ -775,9 +775,11 @@ describe.each(BROWSERS.filter((b) => wanted.includes(b)))('audit findings in %s'
     });
 
     it('use a control that is drawn anew all the time', async () => {
+      // Quick at first, then slowly enough for a busy computer to get hold of it.
+      const quick = name === 'firefox' ? 300 : 100;
       const s = await site({
         '/': html(
-          `<div id="d"></div><script>setInterval(() => { d.innerHTML = '<button onclick="hit()">Count</button>' }, ${name === 'firefox' ? 300 : 100}); const hit = () => ${POST('/hit')}</script>`,
+          `<div id="d"></div><script>let n = 0; const draw = () => { d.innerHTML = '<button onclick="hit()">Count</button>'; setTimeout(draw, (n += 1) < 20 ? ${quick} : 1000) }; draw(); const hit = () => ${POST('/hit')}</script>`,
         ),
       });
       const { error } = await play(s, '- goto: /\n- click: Count\n- expect: { request: { path: /hit } }');

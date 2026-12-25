@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
@@ -12,7 +12,8 @@ import { newRunId } from '../../src/run.js';
 
 // Regression cases of the security audit for programs, approvals and files.
 
-const tmp = mkdtempSync(join(tmpdir(), 'coresweep-launch-'));
+// A process reports its directory without links, and on macOS the temporary directory is one.
+const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'coresweep-launch-')));
 afterAll(() => rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
 let n = 0;
 const fresh = (name: string): string => {
