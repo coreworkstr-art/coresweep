@@ -29,7 +29,7 @@ const CONTROLS = [
   [HOME, 'button', 'Use camera'],
   [HOME, 'button', 'Below the fold'],
   [DIALOG, 'button', 'OK'],
-  [DIALOG, 'button', 'KEEP TREES'],
+  [DIALOG, 'button', 'Keep trees'],
   [DETAILS, 'switch', 'Water daily'],
   [DETAILS, 'button', 'Measure height'],
 ];
@@ -60,8 +60,9 @@ describe.runIf(device)('Android app', () => {
   afterAll(() => ws.dispose());
 
   it('finds every control on every screen', () => {
-    const seen = r.entries.map((e) => [e.element.screen, e.element.role, e.element.name].join('|'));
-    expect(CONTROLS.map((c) => c.join('|')).filter((c) => !seen.includes(c))).toEqual([]);
+    const seen = r.entries.map((e) => [e.element.screen, e.element.role, e.element.name].join('|').toLowerCase());
+    // Older versions of Android write the buttons of a dialog in capitals.
+    expect(CONTROLS.map((c) => c.join('|').toLowerCase()).filter((c) => !seen.includes(c))).toEqual([]);
     expect(r.entries).toHaveLength(CONTROLS.length);
     expect(r.counts.pending).toBe(0);
   });
