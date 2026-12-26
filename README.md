@@ -16,7 +16,7 @@ It works from the command line, in CI, and through any assistant that supports M
 You need Node.js 24 or newer. Start your app, then:
 
 ```sh
-npm install --save-dev https://github.com/coreworkstr-art/coresweep/releases/download/v0.1.0/coresweep-0.1.0.tgz
+npm install --save-dev --allow-remote=all https://github.com/coreworkstr-art/coresweep/releases/download/v0.1.0/coresweep-0.1.0.tgz
 npx playwright install chromium
 npx coresweep run http://localhost:3000
 ```
@@ -24,7 +24,9 @@ npx coresweep run http://localhost:3000
 No account, API key or test code is required. The report is written to `.coresweep`.
 
 > [!IMPORTANT]
-> CoreSweep is not on npm yet. Install it from the release as shown above, and do not install a package called `coresweep` from the npm registry. The editor settings, the Claude Code plugin and the GitHub Action below load CoreSweep from npm, so they work once it is published there.
+> CoreSweep is only released on GitHub. A package called `coresweep` in the npm registry does not come from this project.
+
+npm 12 and later refuse packages from an address unless you allow them. Put `allow-remote=root` into the `.npmrc` of your project, so that later installs work without the option.
 
 ### With an AI coding assistant
 

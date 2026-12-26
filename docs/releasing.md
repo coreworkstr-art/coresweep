@@ -18,28 +18,25 @@ Set these once. The workflows rely on them.
 - Branch protection for `main`: pull requests only, with the jobs `check`, `test`, `sandbox` and `codeql` required
 - A tag rule that lets only maintainers create `v*` tags
 - Immutable releases and private vulnerability reporting switched on
-- An environment `npm` with a required reviewer
-- On npmjs.com, a trusted publisher for `release.yml` and the environment `npm`. Token publishing is switched off.
 
-The first version has to be published by hand, because npm only accepts a trusted publisher for a package that exists. Publish the file from the GitHub release with two-factor authentication: `npm publish ./coresweep-0.1.0.tgz --access public`. Then add the trusted publisher, set the repository variable `NPM_PUBLISH` to `true`, and change the quick start in the README to `npm install --save-dev coresweep`. Until that variable is set, a tag only creates a GitHub release.
+CoreSweep is only released on GitHub. The plugin, the editor settings, the action and the README name the file of one version.
 
 ## Publish a version
 
-1. Update the version in `package.json`, `npm-shrinkwrap.json` and the plugin manifests, and write the changelog.
+1. Update the version in `package.json`, `npm-shrinkwrap.json`, the plugin manifest, the README and the skill, and write the changelog.
 2. Run `npm test` and `npm run acceptance -- --docker --repeat 5`. Run the Android tests if anything under `src/mobile` or `tools` changed.
 3. Merge, wait for the nightly run to pass, then tag the commit: `git tag -s v1.2.3 && git push origin v1.2.3`.
-4. Approve the deployment to the environment `npm`.
-5. Install the published version in an empty project and check it as [SECURITY.md](../SECURITY.md) describes.
+4. The workflow builds and attests the package and creates the release. Install the published version in an empty project and check it as [SECURITY.md](../SECURITY.md) describes.
 
 ## Take a version back
 
-Published versions stay available, because removing one breaks the people who use it.
+A published release cannot be changed, and removing it breaks the people who use it.
 
-1. Point `latest` at the last good version: `npm dist-tag add coresweep@1.2.2 latest`.
-2. Explain the problem: `npm deprecate coresweep@1.2.3 "Use 1.2.4, see the changelog"`.
+1. Mark the last good version as the latest release: `gh release edit v1.2.2 --latest`.
+2. Explain the problem at the top of the notes of the bad version.
 3. Fix it in a new patch version.
 
-If the package itself was tampered with, contact npm support at once. Remove the trusted publisher and check the attestations to find out which workflow run built the package.
+If the package itself was tampered with, delete the release and check the attestations to find out which workflow run built the package.
 
 ## Handle a vulnerability
 

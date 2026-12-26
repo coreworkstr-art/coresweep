@@ -8,7 +8,7 @@
   "mcpServers": {
     "coresweep": {
       "command": "npx",
-      "args": ["-y", "coresweep@0.1.0", "mcp"]
+      "args": ["-y", "--allow-remote=all", "https://github.com/coreworkstr-art/coresweep/releases/download/v0.1.0/coresweep-0.1.0.tgz", "mcp"]
     }
   }
 }

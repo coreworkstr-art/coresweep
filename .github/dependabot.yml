@@ -6,6 +6,9 @@ updates:
     cooldown: { default-days: 7 }
     groups:
       development: { dependency-type: development }
+    ignore:
+      # The types stay on the oldest version of Node.js that is supported.
+      - { dependency-name: '@types/node', update-types: ['version-update:semver-major'] }
   - package-ecosystem: npm
     directories: [/tools/android, /tools/ios]
     schedule: { interval: monthly }

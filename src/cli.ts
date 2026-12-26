@@ -322,7 +322,7 @@ async function main(argv: string[]): Promise<number> {
         for (const k of ['changed', 'missing', 'added'] as const) for (const f of r[k]) console.log(line(`${k}: ${f}`));
         if (r.toolsChanged) console.log('changed: MCP tool definitions');
       }
-      console.log('This is a self-check. For proof of origin run: npm audit signatures');
+      console.log('This is a self-check. SECURITY.md describes how to check where the package came from.');
       return r.ok ? 0 : 1;
     }
     case 'mcp': {

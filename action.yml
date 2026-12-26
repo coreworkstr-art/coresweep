@@ -46,7 +46,8 @@ runs:
         case "$BROWSER" in chromium|firefox|webkit) list="$BROWSER" ;; all) list="chromium firefox webkit" ;; *) echo "::error::Unknown browser"; exit 2 ;; esac
         version="$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version' "$GITHUB_ACTION_PATH/package.json")"
         mkdir -p "$TOOL_DIR"
-        npm install --prefix "$TOOL_DIR" --no-audit --no-fund --ignore-scripts "coresweep@$version"
+        npm install --prefix "$TOOL_DIR" --no-audit --no-fund --ignore-scripts --allow-remote=all \
+          "https://github.com/coreworkstr-art/coresweep/releases/download/v$version/coresweep-$version.tgz"
         (cd "$TOOL_DIR" && npm audit signatures)
         node "$TOOL_DIR/node_modules/playwright/cli.js" install --with-deps $list
     - name: Test
