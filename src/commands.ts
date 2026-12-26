@@ -68,8 +68,11 @@ export function exportTests(cwd: string, config: Config, report?: Report): strin
 export const EDITORS = ['claude', 'cursor', 'vscode', 'codex', 'gemini', 'windsurf', 'zed', 'jetbrains'] as const;
 export type Editor = (typeof EDITORS)[number];
 
+/** CoreSweep is not on npm. Whoever takes the name there is somebody else. */
+export const PACKAGE = `https://github.com/coreworkstr-art/coresweep/releases/download/v${VERSION}/coresweep-${VERSION}.tgz`;
 // The exact version is pinned: a new release never runs without a visible edit.
-const command = { command: 'npx', args: ['-y', `coresweep@${VERSION}`, 'mcp'] };
+// npm 12 and later only load a package from an address when told so.
+const command = { command: 'npx', args: ['-y', '--allow-remote=all', PACKAGE, 'mcp'] };
 
 /** Adds the server to a JSON settings file and keeps everything else in it. */
 function mergeJson(cwd: string, name: string, key: string, entry: object): string {
@@ -102,7 +105,7 @@ export function connectEditor(cwd: string, editor: Editor): string {
     case 'zed':
       return mergeJson(cwd, join('.zed', 'settings.json'), 'context_servers', command);
     case 'codex':
-      return `Codex: run  codex mcp add coresweep -- npx -y coresweep@${VERSION} mcp`;
+      return `Codex: run  codex mcp add coresweep -- npx -y --allow-remote=all ${PACKAGE} mcp`;
     case 'windsurf':
       return `Windsurf: add this to ~/.codeium/windsurf/mcp_config.json  ${json}`;
     case 'jetbrains':

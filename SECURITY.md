@@ -21,7 +21,6 @@ A destructive control that CoreSweep did not recognise is a bug worth reporting 
 ## Check what you installed
 
 ```sh
-npm audit signatures                                   # registry signature and provenance
 gh attestation verify coresweep-<version>.tgz --repo coreworkstr-art/coresweep \
   --signer-workflow coreworkstr-art/coresweep/.github/workflows/build.yml
 gh attestation verify coresweep-<version>.tgz --repo coreworkstr-art/coresweep \
@@ -29,7 +28,7 @@ gh attestation verify coresweep-<version>.tgz --repo coreworkstr-art/coresweep \
 npx coresweep verify                                   # installed files against the release manifest
 ```
 
-The first three prove where the package came from. `coresweep verify` only detects changes made after installation, and the same comparison runs before every test. Someone who can replace the files can replace the check as well.
+The first two prove where the package came from. `npm audit signatures` checks its dependencies. `coresweep verify` only detects changes made after installation, and the same comparison runs before every test. Someone who can replace the files can replace the check as well.
 
 The package contains a lock file with the hash of every dependency, so you get the versions that were tested. The runner image and Appium are installed from lock files too.
 

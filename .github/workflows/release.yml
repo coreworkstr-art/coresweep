@@ -13,31 +13,8 @@ jobs:
       id-token: write
       attestations: write
 
-  publish:
-    needs: build
-    # Set this variable once the package exists on npm and trusts this workflow.
-    if: vars.NPM_PUBLISH == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    # Add required reviewers to this environment in the repository settings.
-    environment: npm
-    permissions:
-      actions: read
-      id-token: write
-    steps:
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with: { node-version: 24, registry-url: 'https://registry.npmjs.org', package-manager-cache: false }
-      - name: Download the package
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh run download "$GITHUB_RUN_ID" --name package --repo "$GITHUB_REPOSITORY"
-      - run: sha256sum --check SHA256SUMS
-      - name: Publish with trusted publishing
-        run: npm publish ./coresweep-*.tgz --ignore-scripts --access public
-
   release:
-    needs: [build, publish]
-    if: ${{ !cancelled() && needs.build.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.publish.result) }}
+    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

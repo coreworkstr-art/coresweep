@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as fc from 'fast-check';
 import { afterAll, describe, expect, it } from 'vitest';
-import { connectEditor, EDITORS, initProject } from '../../src/commands.js';
+import { connectEditor, EDITORS, initProject, PACKAGE } from '../../src/commands.js';
 import { authorizedHosts, inside, loadConfig } from '../../src/config.js';
 import { hashTree, verifyTree } from '../../src/core/integrity.js';
 import { decide, judgeRequest } from '../../src/core/policy.js';
@@ -476,8 +476,11 @@ describe('project files', () => {
     mkdirSync(dir);
     initProject(dir, undefined, [...EDITORS]);
     for (const f of ['.mcp.json', '.cursor/mcp.json', '.vscode/mcp.json', '.gemini/settings.json', '.zed/settings.json'])
-      expect(readFileSync(join(dir, f), 'utf8'), f).toContain(`coresweep@${VERSION}`);
-    for (const e of ['codex', 'windsurf', 'jetbrains'] as const) expect(connectEditor(dir, e)).toContain(`coresweep@${VERSION}`);
+      expect(readFileSync(join(dir, f), 'utf8'), f).toContain(PACKAGE);
+    for (const e of ['codex', 'windsurf', 'jetbrains'] as const) expect(connectEditor(dir, e)).toContain(PACKAGE);
+    // The plugin and the first command in the README name the same file.
+    for (const f of ['.claude-plugin/plugin.json', 'README.md', 'skills/coresweep/SKILL.md'])
+      expect(readFileSync(f, 'utf8'), f).toContain(PACKAGE);
     writeFileSync(join(dir, '.mcp.json'), '{ // comment\n}');
     expect(connectEditor(dir, 'claude')).toContain('by hand');
     expect(readFileSync(join(dir, '.mcp.json'), 'utf8')).toContain('// comment');
