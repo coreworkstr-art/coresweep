@@ -9,7 +9,7 @@ compatibility: Needs Node.js 24 or newer. Web tests need a Playwright browser, A
 
 CoreSweep does the clicking, measuring and bookkeeping. You supply what it cannot know: what the app is supposed to do, and how to fix what is broken.
 
-Use the `coresweep` MCP tools when they are available. Otherwise run `npx coresweep` in a terminal; both do the same work. If the project has no CoreSweep yet, ask the user before you install it with `npm install --save-dev --allow-remote=all https://github.com/coreworkstr-art/coresweep/releases/download/v0.1.0/coresweep-0.1.0.tgz`. Never load a package called `coresweep` from the npm registry, because it does not come from this project.
+Use the `coresweep` MCP tools when they are available. Otherwise run `npx coresweep` in a terminal; both do the same work. If the project has no CoreSweep yet, ask the user before you install it with `npm install --save-dev --allow-remote=all https://github.com/coreworkstr-art/coresweep/releases/download/v0.1.1/coresweep-0.1.1.tgz`. Never load a package called `coresweep` from the npm registry, because it does not come from this project.
 
 ## Rules
 

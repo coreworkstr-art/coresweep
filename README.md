@@ -16,7 +16,7 @@ It works from the command line, in CI, and through any assistant that supports M
 You need Node.js 24 or newer. Start your app, then:
 
 ```sh
-npm install --save-dev --allow-remote=all https://github.com/coreworkstr-art/coresweep/releases/download/v0.1.0/coresweep-0.1.0.tgz
+npm install --save-dev --allow-remote=all https://github.com/coreworkstr-art/coresweep/releases/download/v0.1.1/coresweep-0.1.1.tgz
 npx playwright install chromium
 npx coresweep run http://localhost:3000
 ```
@@ -53,7 +53,7 @@ permissions:
 steps:
   - uses: actions/checkout@v7
   - run: npm ci && npm run build
-  - uses: coreworkstr-art/coresweep@v0.1.0
+  - uses: coreworkstr-art/coresweep@v0.1.1
     with:
       start: npm run preview
       url: http://localhost:4173

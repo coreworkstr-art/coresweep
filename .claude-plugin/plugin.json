@@ -1,6 +1,6 @@
 {
   "name": "coresweep",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "End-to-end tests for web and mobile apps that account for every control",
   "author": { "name": "CoreSweep contributors" },
   "license": "Apache-2.0",
@@ -8,7 +8,7 @@
   "mcpServers": {
     "coresweep": {
       "command": "npx",
-      "args": ["-y", "--allow-remote=all", "https://github.com/coreworkstr-art/coresweep/releases/download/v0.1.0/coresweep-0.1.0.tgz", "mcp"]
+      "args": ["-y", "--allow-remote=all", "https://github.com/coreworkstr-art/coresweep/releases/download/v0.1.1/coresweep-0.1.1.tgz", "mcp"]
     }
   }
 }
