@@ -625,7 +625,10 @@ export class Probe {
     await this.page.waitForLoadState('domcontentloaded', { timeout: maxMs }).catch(() => {});
     let last = await this.mutations();
     let quiet = 0;
-    while ((Date.now() < end || open()) && quiet < 3) {
+    // What a stopped request breaks can show late on a slow machine. It must not
+    // be taken for the work of the next control.
+    const enough = () => (this.seen.blocked.some((b) => b.risk !== 'external') ? 12 : 3);
+    while ((Date.now() < end || open()) && quiet < enough()) {
       await new Promise((r) => setTimeout(r, 40));
       const now = await this.mutations();
       quiet = now === last && this.#inflight.size === 0 ? quiet + 1 : 0;

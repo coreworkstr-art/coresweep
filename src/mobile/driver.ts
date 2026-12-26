@@ -14,7 +14,7 @@ export class Device {
     readonly size: { width: number; height: number },
   ) {}
 
-  static async open(cfg: MobileConfig, server: string): Promise<Device> {
+  static async open(cfg: MobileConfig, server: string, pause = 3000): Promise<Device> {
     const caps: Record<string, unknown> =
       cfg.platform === 'android'
         ? {
@@ -43,10 +43,16 @@ export class Device {
             'appium:reduceMotion': true,
             ...(cfg.device ? { 'appium:udid': cfg.device } : {}),
           };
-    const res = (await http(`${server}/session`, 'POST', { capabilities: { alwaysMatch: caps, firstMatch: [{}] } }, 240_000)) as {
-      sessionId: string;
-      capabilities: Record<string, unknown>;
-    };
+    const start = () => http(`${server}/session`, 'POST', { capabilities: { alwaysMatch: caps, firstMatch: [{}] } }, 240_000);
+    let made = start();
+    // A new device needs a moment to notice the keyboard that Appium has just installed.
+    for (let i = 0; i < 4; i += 1)
+      made = made.catch(async (e) => {
+        if (!/Unknown input method/.test(String(e))) throw e;
+        await new Promise((r) => setTimeout(r, pause));
+        return start();
+      });
+    const res = (await made) as { sessionId: string; capabilities: Record<string, unknown> };
     const c = res.capabilities;
     const get = (k: string) => c[k] ?? c[`appium:${k}`];
     const base = `${server}/session/${res.sessionId}`;

@@ -41,6 +41,8 @@ jobs:
         with: { node-version: "${{ matrix.node }}", cache: npm }
       - run: npm ci --ignore-scripts
       - run: npx playwright install --with-deps chromium firefox webkit
+        # A package mirror that hangs should not use up the time of the whole job.
+        timeout-minutes: 10
       - run: npm run build
       - run: npm test
         env:

@@ -148,6 +148,45 @@ describe('typing on a device', () => {
   });
 });
 
+describe('a session on a new device', () => {
+  const open = async (failures: number, message: string) => {
+    let asked = 0;
+    const server = createServer((req, res) => {
+      if (req.url === '/session') asked += 1;
+      const fails = req.url === '/session' && asked <= failures;
+      const value = fails
+        ? { error: 'unknown error', message }
+        : req.url === '/session'
+          ? { sessionId: 's', capabilities: {} }
+          : { width: 400, height: 800 };
+      res.writeHead(fails ? 500 : 200, { 'content-type': 'application/json' }).end(JSON.stringify({ value }));
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    try {
+      const { port } = server.address() as AddressInfo;
+      const cfg = configSchema.parse({ mobile: { platform: 'android', app: 'app.apk' } }).mobile;
+      const error = await Device.open(cfg as NonNullable<typeof cfg>, `http://127.0.0.1:${port}`, 1).then(
+        () => '',
+        (e) => String(e),
+      );
+      return { asked, error };
+    } finally {
+      server.close();
+    }
+  };
+  it('is asked for again until the device knows the keyboard of Appium', async () => {
+    const message = 'Unknown input method io.appium.settings/.EmptyIME cannot be enabled for user #0';
+    expect(await open(2, message)).toEqual({ asked: 3, error: '' });
+    expect(await open(99, message)).toEqual({ asked: 5, error: expect.stringContaining('Unknown input method') });
+  });
+  it('is not asked for again after any other error', async () => {
+    expect(await open(99, 'The app could not be installed')).toEqual({
+      asked: 1,
+      error: expect.stringContaining('could not be installed'),
+    });
+  });
+});
+
 describe('text in a field when the device is turned', () => {
   /** `empty` tells for which readings after the first one the field looks empty. */
   const sweep = async (empty: (reading: number) => boolean) => {
