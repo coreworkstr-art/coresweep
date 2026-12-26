@@ -666,8 +666,8 @@ describe.each(BROWSERS.filter((b) => wanted.includes(b)))('audit findings in %s'
     expect(r.verdict).toBe('fail');
     // On a whole screen nobody can tell, and the report says so.
     const screen = await sweep({
-      '/': html(`<button onclick="this.append('.')">Count</button><script>fetch('/x', { method: 'DELETE' }).catch(() => {});
-        setTimeout(() => { throw new Error('own bug') }, 60)</script>`),
+      '/': html(`<button onclick="this.append('.')">Count</button><script>
+        fetch('/x', { method: 'DELETE' }).catch(() => setTimeout(() => { throw new Error('own bug') }, 60))</script>`),
     });
     expect(screen.r.gaps).toEqual([expect.stringMatching(/^Errors on \/ could not be judged/)]);
     expect(screen.r.verdict).toBe('incomplete');
