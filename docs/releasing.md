@@ -21,7 +21,7 @@ Set these once. The workflows rely on them.
 - An environment `npm` with a required reviewer
 - On npmjs.com, a trusted publisher for `release.yml` and the environment `npm`. Token publishing is switched off.
 
-The first version has to be published by hand, because npm only accepts a trusted publisher for a package that exists. Publish it with two-factor authentication from a clean checkout of the tag.
+The first version has to be published by hand, because npm only accepts a trusted publisher for a package that exists. Publish the file from the GitHub release with two-factor authentication: `npm publish ./coresweep-0.1.0.tgz --access public`. Then add the trusted publisher, set the repository variable `NPM_PUBLISH` to `true`, and change the quick start in the README to `npm install --save-dev coresweep`. Until that variable is set, a tag only creates a GitHub release.
 
 ## Publish a version
 
