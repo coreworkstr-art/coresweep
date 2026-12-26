@@ -25,6 +25,7 @@ jobs:
       - run: node dist/cli.js verify
       - run: npm pack --ignore-scripts
       - run: node scripts/sbom.mjs coresweep.cdx.json
+      - run: node scripts/notes.mjs notes.md
       - run: sha256sum coresweep-*.tgz coresweep.cdx.json > SHA256SUMS
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -40,3 +41,4 @@ jobs:
             coresweep-*.tgz
             coresweep.cdx.json
             SHA256SUMS
+            notes.md

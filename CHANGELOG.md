@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A missing page is reported even when its address contains the word "favicon"
+
 ## 0.1.0
 
 First release.

@@ -19,7 +19,7 @@ import { plan } from '../../src/sandbox/run.js';
 import { type Fingerprint, heal } from '../../src/scenario/heal.js';
 import { expand, parseScenario } from '../../src/scenario/schema.js';
 import { VERSION } from '../../src/version.js';
-import { tabKey } from '../../src/web/checks.js';
+import { tabKey, UNASKED } from '../../src/web/checks.js';
 import { extremeValue, formCases, invalidValue, PROBE, validValue } from '../../src/web/values.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'coresweep-unit-'));
@@ -514,4 +514,9 @@ it('reaches every control with the keyboard, which takes another key in Safari o
     ['firefox', 'darwin'],
   ] as const)
     expect(tabKey(browser, platform)).toBe('Tab');
+});
+
+it('only excuses missing files that the browser asked for by itself', () => {
+  for (const p of ['/favicon.ico', '/app/favicon-32x32.png', '/main.js.map']) expect(UNASKED.test(p), p).toBe(true);
+  for (const p of ['/favicon/help', '/my-favicons', '/map', '/site.map/edit']) expect(UNASKED.test(p), p).toBe(false);
 });

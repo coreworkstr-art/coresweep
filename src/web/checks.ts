@@ -16,6 +16,9 @@ export type Raise = (f: Pick<Finding, 'rule' | 'severity' | 'title' | 'detail'> 
 export const NETWORK =
   /failed to fetch|networkerror|network error|network request failed|load failed|ERR_NETWORK|cross-origin request blocked/i;
 
+/** Files that the browser asks for by itself. */
+export const UNASKED = /\/favicon[^/]*$|\.map$/;
+
 const HELP = 'https://playwright.dev/docs/best-practices';
 const stripOrigin = (url: string, origin: string) => (url.startsWith(origin) ? url.slice(origin.length) || '/' : url);
 
@@ -77,7 +80,7 @@ export async function universal(seen: Observation, origin: string, raise: Raise)
         title: `${r.method} ${where} returned ${r.status}`,
         detail: `The server failed to handle ${r.method} ${r.url}.`,
       });
-    else if (r.status === 404 && own && r.method === 'GET' && !/favicon|\.map$/.test(where))
+    else if (r.status === 404 && own && r.method === 'GET' && !UNASKED.test(where))
       await fault({ rule: 'not-found', severity: 'medium', title: `${where} does not exist`, detail: `GET ${r.url} returned 404.` });
     else if (r.status === 0 && own)
       await fault({

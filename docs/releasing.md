@@ -15,9 +15,12 @@ New checks and new words in the safety policy can change the result of a run. Th
 
 Set these once. The workflows rely on them.
 
-- Branch protection for `main`: pull requests only, with the jobs `check`, `test`, `sandbox` and `codeql` required
-- A tag rule that lets only maintainers create `v*` tags
-- Immutable releases and private vulnerability reporting switched on
+- A rule for `main`: no deletion, no force push, a linear history, and only commits on which `check`, `sandbox`, `android`, `codeql` and the Linux and Windows jobs of `test` have passed. The macOS job is not required, because GitHub sometimes has no macOS runner for hours.
+- Rules for `v*` tags: only admins create them, and nobody moves or deletes them
+- Immutable releases, private vulnerability reporting, secret scanning and push protection switched on
+- Actions limited to those of GitHub and the two others that the workflows use, all pinned by commit
+- Workflow runs of outside contributors wait for approval
+- Squash merges only
 
 CoreSweep is only released on GitHub. The plugin, the editor settings, the action and the README name the file of one version.
 

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a vulnerability
+    url: https://github.com/coreworkstr-art/coresweep/security/advisories/new
+    about: Reports stay private until a fix is released.
